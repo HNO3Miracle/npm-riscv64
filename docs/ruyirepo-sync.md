@@ -66,8 +66,11 @@ repository under **Settings → Secrets and variables → Actions**:
 
 The token needs, on **both** target repositories, `Contents: Read and write` and
 `Pull requests: Read and write` (a fine-grained PAT) or the `repo` scope (a classic
-one). The bot must be a collaborator with write access on both repositories; the
-assignee and the reviewers must have access too, or GitHub refuses the request. The
+one). Assigning the PR is an *issue* field, so a fine-grained token also needs
+`Issues: Read and write`; without it the PR still opens and the log says
+`could not apply assignee <login>: ...` with gh's own reason. The bot must be a
+collaborator with write access on both repositories; the assignee and the reviewers
+must have access too, or GitHub refuses the request. The
 bot cannot be asked to review its own PR - the script drops that entry.
 
 The schedule is written into the workflow: a variable cannot inject a `cron`, so
@@ -166,6 +169,9 @@ trusting the schedule.
 | `jsons: invalid` / a red schema message | never merged: the generator refuses to write an invalid document at all |
 | the file is missing in the target repository | first run: the PR creates it, and the body says so |
 | PRs piling up | expected: one a day, and the body names the one it supersedes. `close_stale` closes the previous one when you want a single open PR |
+| `could not apply assignee <login>: Resource not accessible` | the token cannot assign: a fine-grained PAT is missing `Issues: Read and write` (the PR is open and fine, only the assignee is missing) |
+| `could not apply assignee <login>: Assignee has no access to repository` | that login cannot see the target repository: add it as a collaborator |
+| `could not apply label automation/npm-sync` | the target repository does not define that label; harmless |
 
 ## Changing the shape
 

@@ -471,6 +471,47 @@ class RenderTests(unittest.TestCase):
 # --------------------------------------------------------------------------
 
 
+class PrBodyTests(unittest.TestCase):
+    """The PR body, which is the only thing a reviewer reads."""
+
+    PUBLISHED = {"bufferutil": ["4.2.0"], "rolldown": ["1.3.3"], "utf-8-validate": ["6.0.6"]}
+
+    def body(self, change) -> str:
+        lookup = FixedLookup(self.PUBLISHED)
+        result = sync.collect(ROOT / "packages", "RuyiRepo/npm-riscv64", "main", lookup)
+        return sync.render_pr_body(
+            result, change, ("RuyiRepo/RuyiRepo.github.io", "src/data/npm.json"),
+            "2026-11-30 11:00 (UTC+8)", "RuyiRepo/npm-riscv64", "main", FIXED_COMMIT,
+        )
+
+    def test_the_first_run_does_not_print_an_empty_table(self):
+        # A header and a separator with no rows is noise; the sentence above already says
+        # what happened.
+        body = self.body(sync.Change(exists=False))
+        self.assertNotIn("| change | packages |", body)
+        self.assertIn("this PR creates it", body)
+
+    def test_a_timestamp_only_run_reports_the_count_in_one_row(self):
+        body = self.body(sync.Change(exists=True, timestamp_only=True, unchanged=3, previous_updated_at="1796000000"))
+        self.assertIn("No package changes", body)
+        self.assertIn("previous timestamp: `1796000000`", body)
+        self.assertIn("| unchanged | 3 row(s) |", body)
+        self.assertNotIn("| added |", body)
+        self.assertNotIn("| updated |", body)
+        self.assertNotIn("| removed |", body)
+
+    def test_an_empty_list_does_not_print_a_header_only_table(self):
+        body = self.body(sync.Change(exists=True, timestamp_only=True, unchanged=0))
+        self.assertNotIn("| change | packages |", body)
+
+    def test_a_real_change_prints_the_rows_it_has(self):
+        body = self.body(sync.Change(exists=True, added=["demo@1.0.0"], unchanged=2))
+        self.assertIn("| change | packages |", body)
+        self.assertIn("| added | `demo@1.0.0` |", body)
+        self.assertIn("| unchanged | 2 row(s) |", body)
+        self.assertNotIn("| updated |", body)
+
+
 class DocumentTests(unittest.TestCase):
     def good(self) -> dict:
         return sync.document(
@@ -1032,6 +1073,26 @@ class PullRequestScriptTests(unittest.TestCase):
         reviewer_line = [c for c in edits.splitlines() if "--add-reviewer" in c][0]
         self.assertIn("CannedFish", reviewer_line)
         self.assertNotIn("bot-account", reviewer_line)
+
+    def test_a_failed_property_names_the_reason_gh_gave(self):
+        # "could not apply assignee" alone does not say whether the token lacks a scope or
+        # the login lacks access to the repository; gh's own words do.
+        gh = self.root / "bin" / "gh"
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' \"$*\" >> " + str(self.gh_calls) + "\n"
+            "if [ \"$1 $2\" = 'pr list' ]; then cat " + str(self.gh_list_answer) + "; exit 0; fi\n"
+            "if [ \"$1 $2\" = 'pr create' ]; then printf 'https://github.com/o/r/pull/11\\n'; exit 0; fi\n"
+            "printf 'HTTP 422: Validation Failed (https://api.github.com/graphql)\\n"
+            "Assignee has no access to repository\\n' >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        proc = self.run_script("new content\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Assignee has no access to repository", proc.stdout)
+        self.assertIn("::warning::could not apply", proc.stdout)
 
     def test_a_misconfigured_reviewer_does_not_cost_the_run_its_pr(self):
         # The stub gh fails every `pr edit`, the way GitHub does for a login that lacks

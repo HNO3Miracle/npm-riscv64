@@ -731,14 +731,20 @@ def render_pr_body(
             lines.append(f"previous timestamp: `{change.previous_updated_at}`")
             lines.append("")
 
-    lines.append("| change | packages |")
-    lines.append("|:---|:---|")
+    # A table with only a header is noise: when there is nothing to compare (the first
+    # run) or nothing to report (a timestamp-only run), the sentence above already says
+    # what happened. Print the table only when it has rows.
+    rows: list[str] = []
     for label, items in (("added", change.added), ("updated", change.updated), ("removed", change.removed)):
         if items:
-            lines.append(f"| {label} | {', '.join(f'`{i}`' for i in items)} |")
+            rows.append(f"| {label} | {', '.join(f'`{i}`' for i in items)} |")
     if change.unchanged:
-        lines.append(f"| unchanged | {change.unchanged} row(s) |")
-    lines.append("")
+        rows.append(f"| unchanged | {change.unchanged} row(s) |")
+    if rows:
+        lines.append("| change | packages |")
+        lines.append("|:---|:---|")
+        lines.extend(rows)
+        lines.append("")
 
     if sync.not_published:
         lines.append("### Not published yet")
