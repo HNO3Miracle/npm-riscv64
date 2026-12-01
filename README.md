@@ -1,6 +1,8 @@
 # npm-riscv64
 
 [![build riscv64 packages](https://github.com/RuyiRepo/npm-riscv64/actions/workflows/build.yml/badge.svg)](https://github.com/RuyiRepo/npm-riscv64/actions/workflows/build.yml)
+[![verify on riscv64 hardware](https://github.com/RuyiRepo/npm-riscv64/actions/workflows/verify-physical.yml/badge.svg)](https://github.com/RuyiRepo/npm-riscv64/actions/workflows/verify-physical.yml)
+[![Sync npm support list](https://github.com/RuyiRepo/npm-riscv64/actions/workflows/sync-ruyirepo.yml/badge.svg)](https://github.com/RuyiRepo/npm-riscv64/actions/workflows/sync-ruyirepo.yml)
 
 Recipes for building riscv64 binaries of npm packages, plus the CI that turns them
 into published packages.
