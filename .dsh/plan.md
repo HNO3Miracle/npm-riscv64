@@ -1122,3 +1122,37 @@ rolldown 只需要交叉 gcc 做链接，不涉及该限制。
   并把 runner 工具清单做成可执行的 `scripts/physical_preflight.sh`（工作流第一步调用，永远 exit 0，
   缺工具 → `environment` verdict 或报告里自报降级；README 与 spec §12.3a/§12.4 记了工具表与安装命令）。
   剩余：补 `file` 后重跑一轮确认 `elf_check: file`；查清组仓库为何没给 rolldown 确认摘要。
+
+### D42 把"已支持 riscv64 的 npm 包"清单发布到主页与主仓（计划见单独文件）
+
+* **问题**：配方树只在本仓库可读。主页 `src/data/npm.json` 与 `ruyirepo` 的 `data/npm.md` 要让外界看到
+  "支持了哪些包、基线是哪一版、增量补丁在哪"，靠手工维护必然与 `packages/**` 漂移。
+* **决定**（完整计划与逐条论证见 `.dsh/主页与主仓同步计划-2026-11-27.md`，决策编号 A1–A16）：
+  以 `packages/**`（本仓库 `main`）为唯一事实源，`scripts/ruyirepo_sync.py` 生成两份文件，
+  `scripts/ruyirepo_pr.sh` 向两个目标仓库各开一条 PR；每日 UTC+8 11:00（`0 3 * * *`）定时执行。
+  * 字段：`noarch` 键名（不用 pypi.json 的 `any`）；`updated_at` 是**字符串形式的 epoch 秒**，与
+    `pypi.json` 同形态；**一行一个版本**（因为 `base`/`patch` 是 per-version）；`name` 保留 `@scope`；
+    `base` = 上游基线 tgz（`.stat` 的 `npm_publish[].base.url`，缺失时按 npm 约定合成）；
+    `patch` = `packages/<pkg>/<ver>/upstream/*.patch` 的 main 分支 raw 直链，**没有就写 `-`**。
+  * 分离式包（wrapper + 多架构 binding，如 rolldown）**只列 wrapper**：实测 binding 的 upstream tarball
+    是 404，写进 `base` 只会是死链。
+  * `updated_at` 语义 = **本次运行时间**，因此**每天都开 PR**（主页据此体现"仍在运营"）；`npm.md` 没有
+    时间戳字段，靠表下一行可见页脚（`Last updated: … (UTC+8) · source: …`）产生每日 diff，否则
+    GitHub 会因"零差异"拒绝建 PR。
+  * 分支 `update-npm-<UTC datetime>`，每天新开；旧 PR 只在正文写 `supersedes #N`，**不自动关闭**，
+    `close-stale` 是手动开关（默认关）。
+  * 组仓库核对是**强制步骤**：版本不存在→剔除并在 PR 正文点名；**查询失败**→保留该行并标
+    `registry unchecked`（一次仓库抖动不该删数据）。
+  * 提交身份 = **bot 账号**，PR 指派 + 请求审查给配置里的人；身份与仓库名全部走 secret/variable
+    （`RUYI_SYNC_*`，只有 token 是 secret），见 `docs/ruyirepo-sync.md`。
+  * `push` 到 `main` 且动到 `packages/**` 时跑**只读检查**：输出落在 run 的 Summary 标签页、commit
+    checks 的 annotation 和 `sync-check` artifact，让改配方的影响立即可见（不建分支、不开 PR）。
+  * 生成器自检不过 → **不产出文件**（失败即不发 PR），避免发布一个形态不合法的主页数据。
+* **已实现（2026-11-27）**：`scripts/ruyirepo_sync.py`（采集/渲染/自检/比对/PR 正文/Summary）、
+  `scripts/ruyirepo_pr.sh`（克隆→覆盖→建分支→提交→推送→`gh pr create`，含 `--dry-run` 与
+  `supersedes`/`close-stale`）、`.github/workflows/sync-ruyirepo.yml`（generate/pr×2/check 四个 job）、
+  `tests/test_ruyirepo_sync.py`（82 条，含用本地裸仓库 + stub `gh` 真跑 PR 脚本）、
+  `tests/golden/ruyirepo/{npm,md}` 快照 + `tests/regen_ruyirepo_golden.py`、
+  `docs/ruyirepo-sync.md`、README「Publishing the support list」、spec §11 一段说明。
+* **尚未落地（需要用户操作）**：bot 账号与其 PAT（`RUYI_SYNC_TOKEN`）、7 个 variable、
+  bot 与 reviewer 在两个目标仓库的权限；以及第一次真 PR 的验收。

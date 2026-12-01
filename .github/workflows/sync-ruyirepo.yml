@@ -1,0 +1,239 @@
+# Publishes the npm support list to the two repositories that consume it.
+#
+# Decisions A1-A16 come from .dsh/主页与主仓同步计划-2026-11-27.md; the operational
+# side (which secrets and variables to set) is docs/ruyirepo-sync.md.
+#
+# What runs when:
+#
+# * schedule (03:00 UTC = 11:00 UTC+8) - generate the two files and open one PR in
+#   each target repository. It opens a PR *every* day on purpose: npm.json's
+#   updated_at and npm.md's footer carry the run's time, so the published lists show
+#   that this project is still alive (A11).
+# * workflow_dispatch - the same, with a dry run and a target filter for rehearsals.
+# * push to main - a read-only check: generate, compare against both target
+#   repositories, and put the diff on the run's summary page and as an annotation.
+#   It never pushes and never opens a PR (A15), but it is how a recipe change shows
+#   its effect on the published list immediately instead of the next morning.
+#
+# The bot, the assignee and the reviewers are configuration, not code (A13); see
+# docs/ruyirepo-sync.md for the exact secrets and variables to set.
+name: Sync npm support list
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: 'Generate and compare, but do not push or open a PR'
+        type: boolean
+        default: false
+      target:
+        description: 'Which target repository to update'
+        type: choice
+        options: [both, home, repo]
+        default: both
+      close-stale:
+        description: 'Close the previous unmerged PR after opening the new one'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'packages/**'
+      - 'scripts/ruyirepo_sync.py'
+      - '.github/workflows/sync-ruyirepo.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruyirepo-sync
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: ${{ vars.RUYI_SYNC_SOURCE_REPO || 'RuyiRepo/npm-riscv64' }}
+  TARGET_HOME: ${{ vars.RUYI_SYNC_TARGET_HOME || 'RuyiRepo/RuyiRepo.github.io' }}
+  TARGET_REPO: ${{ vars.RUYI_SYNC_TARGET_REPO || 'RuyiRepo/ruyirepo' }}
+
+jobs:
+  generate:
+    name: Generate the two files
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      stamp: ${{ steps.gen.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Generate npm.json and npm.md
+        id: gen
+        run: |
+          set -euo pipefail
+          # A plain directory name: actions/upload-artifact skips hidden paths, and a
+          # hidden one is how the physical layer lost its handoff once.
+          python3 scripts/ruyirepo_sync.py \
+            --out-dir sync-out \
+            --source-repo "$SOURCE_REPO" \
+            --source-commit "${GITHUB_SHA:0:7}" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          echo "stamp=$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Show what changed against the target repositories
+        run: |
+          set -euo pipefail
+          mkdir -p targets
+          git clone --quiet --depth 1 --branch main \
+            "https://github.com/${TARGET_HOME}.git" targets/home
+          git clone --quiet --depth 1 --branch main \
+            "https://github.com/${TARGET_REPO}.git" targets/repo
+          python3 scripts/ruyirepo_sync.py \
+            --out-dir sync-out \
+            --source-repo "$SOURCE_REPO" \
+            --source-commit "${GITHUB_SHA:0:7}" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --existing-json targets/home/src/data/npm.json \
+            --existing-md targets/repo/data/npm.md \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-support-files
+          path: sync-out
+          if-no-files-found: error
+
+  pr:
+    name: Open the PR in ${{ matrix.name }}
+    needs: generate
+    if: |
+      github.event_name != 'push' &&
+      (github.event_name == 'schedule' ||
+       inputs.target == 'both' || inputs.target == matrix.name)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: home
+            repo: ${{ vars.RUYI_SYNC_TARGET_HOME || 'RuyiRepo/RuyiRepo.github.io' }}
+            path: src/data/npm.json
+            file: npm.json
+            body: pr-body-home.md
+          - name: repo
+            repo: ${{ vars.RUYI_SYNC_TARGET_REPO || 'RuyiRepo/ruyirepo' }}
+            path: data/npm.md
+            file: npm.md
+            body: pr-body-repo.md
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-support-files
+          path: sync-out
+
+      - name: Check the artifact arrived complete
+        run: |
+          set -euo pipefail
+          # The generate job already wrote the PR bodies next to the files, so both
+          # repositories open the PR from one generation rather than two.
+          test -f "sync-out/${{ matrix.file }}"
+          test -f "sync-out/${{ matrix.body }}"
+
+      - name: Open the pull request
+        env:
+          RUYI_SYNC_TOKEN: ${{ secrets.RUYI_SYNC_TOKEN }}
+          RUYI_SYNC_BOT_NAME: ${{ vars.RUYI_SYNC_BOT_NAME }}
+          RUYI_SYNC_BOT_EMAIL: ${{ vars.RUYI_SYNC_BOT_EMAIL }}
+          RUYI_SYNC_ASSIGNEE: ${{ vars.RUYI_SYNC_ASSIGNEE }}
+          RUYI_SYNC_REVIEWERS: ${{ vars.RUYI_SYNC_REVIEWERS }}
+        run: |
+          set -euo pipefail
+          # Mask the token once, here: it travels in the clone URL, and a git failure
+          # would otherwise print it. Everything downstream (the URL, gh) is covered.
+          echo "::add-mask::${RUYI_SYNC_TOKEN}"
+          branch="update-npm-$(date -u +%Y-%m-%dT%H-%M-%SZ)"
+          args=(--target "${{ matrix.repo }}" --path "${{ matrix.path }}"
+                --file "${{ matrix.file }}" --source-dir sync-out
+                --body "sync-out/${{ matrix.body }}" --branch "$branch"
+                --label automation/npm-sync)
+          if [ "${{ inputs.close-stale }}" = "true" ]; then
+            args+=(--close-stale)
+          fi
+          if [ "${{ inputs.dry-run }}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          bash scripts/ruyirepo_pr.sh "${args[@]}"
+
+  check:
+    name: What this push would change
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Compare against both target repositories (read-only)
+        id: compare
+        run: |
+          set -euo pipefail
+          mkdir -p targets
+          git clone --quiet --depth 1 --branch main "https://github.com/$TARGET_HOME.git" targets/home
+          git clone --quiet --depth 1 --branch main "https://github.com/$TARGET_REPO.git" targets/repo
+          python3 scripts/ruyirepo_sync.py \
+            --out-dir sync-out \
+            --source-repo "$SOURCE_REPO" \
+            --source-commit "${GITHUB_SHA:0:7}" \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --existing-json targets/home/src/data/npm.json \
+            --existing-md targets/repo/data/npm.md \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Annotate the commit's checks with the result
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+
+          report = json.load(open("sync-out/report.json", encoding="utf-8"))
+          known = {k: report[k] for k in ("home", "repo") if k in report}
+          for key, value in known.items():
+              if not value["exists"]:
+                  print(f"::notice::npm {key}: the target file does not exist yet")
+              elif value["timestamp_only"]:
+                  print(f"::notice::npm {key}: no package changes (timestamp only)")
+              else:
+                  print(
+                      "::warning::npm {}: +{} ~{} -{} rows would change".format(
+                          key, len(value["added"]), len(value["updated"]), len(value["removed"])
+                      )
+                  )
+          for item in report.get("not_published", []):
+              print(
+                  "::warning::npm: {}@{} is not served by the registry".format(
+                      item["name"], item["version"]
+                  )
+              )
+          for name in report.get("registry_unchecked", []):
+              print(f"::warning::npm: registry lookup failed for {name}")
+          for item in report.get("skipped", []):
+              print(f"::warning::npm: {item['recipe']} left out - {item['reason']}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-sync-check
+          path: sync-out
+          if-no-files-found: error
