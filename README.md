@@ -598,6 +598,27 @@ build-time patches this repository applies to make a build work, `upstream/` hol
 increments for upstream. The generated `patch` step never touches `upstream/`, and a
 test asserts that.
 
+## Publishing the support list
+
+What this repository supports is also published in two other repositories - the
+homepage reads `src/data/npm.json` (RuyiRepo.github.io) and the ruyirepo repository
+reads `data/npm.md` - and both are generated from `packages/**` here. A scheduled
+workflow opens one pull request per target repository every day at 11:00 (UTC+8). The
+`patch` column of both files links exactly the `upstream/` increments described above,
+and a recipe without one publishes `-` there.
+
+Three things about it are easy to misread. A day without package changes still
+produces a PR, because `updated_at` (and `npm.md`'s footer) carry the run's own time
+and a published list should show that it is current. The registry check drops a
+version it cannot serve and *names* it in the PR body, while a lookup that merely
+*fails* keeps the row and marks it unchecked - a flaky registry must not delete rows
+quietly. And a push to `main` that touches `packages/` runs a read-only check whose
+output lands on that run's summary page and as an annotation, so a recipe change
+shows its effect on the published list immediately rather than next morning.
+
+The operator's view - secrets, variables, the bot account, rehearsal and what to do
+when a run is red - is [docs/ruyirepo-sync.md](docs/ruyirepo-sync.md).
+
 ## Layout
 
 ```

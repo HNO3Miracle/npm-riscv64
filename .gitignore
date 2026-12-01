@@ -17,6 +17,10 @@ physical/
 physical-reports/
 reports/
 tarballs/
+# The npm support list generator's output and the target-repository clones it compares
+# against (docs/ruyirepo-sync.md). Same plain names for the same reason.
+sync-out/
+targets/
 
 # Python bytecode
 __pycache__/

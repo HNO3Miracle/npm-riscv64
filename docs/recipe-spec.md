@@ -676,6 +676,12 @@ the PR description, and `scripts/check_patches.py` (run by `--check-all`, and
 The generated `patch` step never mentions `upstream/`, and a test asserts that:
 build-time and upstream-facing patches cannot drift into each other.
 
+These files are also what the published npm support list links to: `npm.json`'s
+`patch` column and `npm.md`'s are raw links to `packages/<pkg>/<ver>/upstream/*.patch`
+on the source repository's `main`, so a recipe with no upstream increment publishes
+`-` there instead (see docs/ruyirepo-sync.md). Writing a build-time fix into
+`patches/` therefore keeps it out of the published list, which is the intended split.
+
 ## 12. Hardware verification (`physical:`)
 
 A package that builds and passes its tests inside a riscv64 container has still not
