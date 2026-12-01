@@ -710,6 +710,35 @@ class WorkflowTests(unittest.TestCase):
                         f"{job_name}: checkout must not persist credentials",
                     )
 
+    def test_every_job_that_runs_a_repository_script_checks_it_out(self):
+        # A job that only downloads an artifact has no working tree: calling
+        # scripts/ruyirepo_pr.sh there dies with 127 ("No such file or directory").
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        for job_name, job in self.workflow()["jobs"].items():
+            uses_repo_script = any(
+                "scripts/" in str(step.get("run", "")) for step in self.steps_of(job)
+            )
+            if not uses_repo_script:
+                continue
+            checkouts = [
+                step for step in self.steps_of(job)
+                if str(step.get("uses", "")).startswith("actions/checkout")
+            ]
+            self.assertTrue(checkouts, f"{job_name} runs a repository script but never checks the repository out")
+
+    def test_every_script_a_job_runs_exists_in_this_repository(self):
+        # A renamed or mistyped path fails only inside the runner, with exit code 127.
+        import re
+
+        referenced = set()
+        for job in self.workflow()["jobs"].values():
+            for step in self.steps_of(job):
+                for match in re.finditer(r"scripts/([a-z0-9_]+\.[a-z]+)", str(step.get("run", ""))):
+                    referenced.add(f"scripts/{match.group(1)}")
+        self.assertTrue(referenced, "no script references found")
+        for path in sorted(referenced):
+            self.assertTrue((ROOT / path).is_file(), f"the workflow runs {path}, which does not exist")
+
     def test_the_pr_jobs_use_the_bot_token_and_the_pr_script(self):
         jobs = self.workflow()["jobs"]
         pr = jobs["pr"]

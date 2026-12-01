@@ -169,6 +169,13 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
+      # The scripts live in this repository, and an artifact is not a checkout: without
+      # this step the job has no scripts/ruyirepo_pr.sh and dies with exit code 127.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
       - uses: actions/download-artifact@v4
         with:
           name: npm-support-files
