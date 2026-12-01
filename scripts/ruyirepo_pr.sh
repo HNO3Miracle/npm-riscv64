@@ -89,7 +89,18 @@ repository_dir="$work/target"
 mkdir -p "$repository_dir/$(dirname "$target_path")"
 cp "$source_dir/$file_name" "$repository_dir/$target_path"
 
-if git -C "$repository_dir" diff --quiet -- "$target_path"; then
+# A .gitignore that covers the data directory would make `git add` fail with its own
+# message; say plainly what it means instead.
+if git -C "$repository_dir" check-ignore --quiet -- "$target_path" 2>/dev/null; then
+  die "$target ignores $target_path (see its .gitignore) - the data cannot be published there"
+fi
+
+# Stage it before looking for a change: `git diff` ignores untracked files, so a file the
+# target repository does not have yet - the ordinary first run - looked exactly like
+# "nothing changed" and the run stopped without opening anything.
+git -C "$repository_dir" add -- "$target_path"
+
+if git -C "$repository_dir" diff --cached --quiet -- "$target_path"; then
   # Nothing changed at all. The npm.md footer and npm.json's updated_at make this rare
   # (only a same-minute rerun); GitHub refuses a PR whose branch has no commits, so
   # stopping here is the honest outcome.
@@ -101,7 +112,7 @@ commit_message="data(npm): update supported npm packages ($(date -u +%Y-%m-%d))"
 
 if [ "$dry_run" = "true" ]; then
   log "dry run: would create branch $branch in $target and open a PR for $target_path"
-  git -C "$repository_dir" diff --stat -- "$target_path" || true
+  git -C "$repository_dir" diff --cached --stat -- "$target_path" || true
 
   # Read-only readiness probe, so a rehearsal answers "would tomorrow's run work?"
   # instead of only "can it generate a file?" The clone above already proved the token
@@ -127,8 +138,14 @@ if [ "$dry_run" = "true" ]; then
   exit 0
 fi
 
+if git -C "$repository_dir" cat-file -e "HEAD:$target_path" 2>/dev/null; then
+  log "updating $target_path"
+else
+  log "creating $target_path - the target repository does not have it yet"
+fi
+
 git -C "$repository_dir" -c user.name="$bot_name" -c user.email="$bot_email" \
-  commit --quiet --message "$commit_message" -- "$target_path"
+  commit --quiet --message "$commit_message"
 git -C "$repository_dir" push --quiet origin "HEAD:refs/heads/${branch}"
 
 supersedes=""
