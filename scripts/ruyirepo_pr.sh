@@ -198,11 +198,17 @@ number="${url##*/}"
 
 pr_edit() {
   # pr_edit <flag> <value> <what>
-  if GH_TOKEN="$token" gh pr edit "$number" --repo "$target" "$1" "$2" >/dev/null 2>&1; then
+  #
+  # The reason gh gives matters: a missing token scope ("Resource not accessible by
+  # integration") and a login without access to the repository ("Validation Failed:
+  # Assignee has no access") are different problems with different fixes. Print what
+  # gh actually said, in one line, instead of guessing.
+  if output="$(GH_TOKEN="$token" gh pr edit "$number" --repo "$target" "$1" "$2" 2>&1)"; then
     log "$3 applied"
   else
-    log "$3 not applied - check that it exists and can see $target"
-    printf '::warning::could not apply %s to %s (%s)\n' "$3" "$url" "$2"
+    reason="$(printf '%s' "$output" | tr '\n' ' ' | tr -s ' ' | cut -c1-240)"
+    log "$3 not applied: $reason"
+    printf '::warning::could not apply %s to %s (%s): %s\n' "$3" "$url" "$2" "$reason"
   fi
 }
 
