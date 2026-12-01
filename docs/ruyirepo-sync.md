@@ -87,8 +87,20 @@ python3 scripts/ruyirepo_sync.py --out-dir .dsh/tmp/sync \
 
 Rehearse a PR against a fork by pointing `RUYI_SYNC_TARGET_HOME` /
 `RUYI_SYNC_TARGET_REPO` at it and dispatching the workflow with `dry_run: true`
-first. `scripts/ruyirepo_pr.sh --dry-run` prints the branch name, the diffstat and
-stops.
+first. `scripts/ruyirepo_pr.sh --dry-run` prints the branch name and the diffstat,
+pushes nothing, and then answers the question a rehearsal is really asked:
+
+```
+[pr] the token can push to RuyiRepo/RuyiRepo.github.io
+[pr] the token can read pull requests in RuyiRepo/RuyiRepo.github.io
+```
+
+Those two lines are read-only probes (`gh api repos/<target> --jq .permissions.push`
+and `gh pr list`), and they cover what a real run needs beyond generating a file:
+the token's write access and its pull request access. A `::warning::` there means
+tomorrow's run would fail at `git push` or at `gh pr create`. What a dry run
+cannot prove is that `Pull requests: write` is granted on a fine-grained token -
+only a real PR shows that.
 
 Dispatch inputs:
 
@@ -116,7 +128,30 @@ Dispatch inputs:
   (`https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group`): a version
   the registry does not serve is **dropped and named** in the PR body, while a lookup
   that *fails* only marks the package unchecked - a flaky registry must not delete
-  rows silently.
+  rows silently. And if the registry says "not published" for **every** recipe, the
+  run refuses instead of publishing an empty list, because that would delete every
+  row in both target repositories; a run that cannot publish anything is not a run
+  worth trusting.
+
+## Readiness checklist before the first scheduled run
+
+The schedule pushes on its own; there is no dry-run mode to forget. It fails only
+for configuration reasons, and each of them is visible in a rehearsal or in a red
+run. In order:
+
+1. the workflow file is on the **default branch** - `schedule` and
+   `workflow_dispatch` do not exist until it is, and after 60 days without
+   repository activity GitHub disables the schedule;
+2. `RUYI_SYNC_TOKEN` exists as a secret (a missing secret reaches the job as an
+   empty string, so the run fails at the identity check rather than silently);
+3. `RUYI_SYNC_BOT_NAME`, `RUYI_SYNC_BOT_EMAIL`, `RUYI_SYNC_ASSIGNEE` exist as
+   variables;
+4. the bot is a collaborator with write access on **both** target repositories;
+5. the assignee and any reviewer can see both target repositories.
+
+A dispatch with `dry_run: true` checks 1-4 for both targets in about a minute and
+prints a warning for whatever is missing. That is the rehearsal to run before
+trusting the schedule.
 
 ## When something is wrong
 

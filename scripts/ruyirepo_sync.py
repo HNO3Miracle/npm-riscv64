@@ -883,6 +883,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     md_text = render_markdown(sync, stamp, args.source_repo, args.source_branch, args.source_commit)
 
     problems = problems_with_document(json.loads(json_text))
+    # Publishing an empty list would remove every row from both target repositories, and
+    # "the registry answered not published for everything" is far more likely to be a
+    # mirror having a bad day than three packages really disappearing. Refuse, so a
+    # person looks; a row-by-row drop still goes through when other rows survive.
+    if sync.not_published and not sync.riscv64:
+        problems.append(
+            "refusing to publish an empty riscv64 list: every row was dropped as "
+            "not published by the registry - check the registry before trusting this run"
+        )
     if problems:
         print("[sync] the generated npm.json is invalid, nothing written:", file=sys.stderr)
         for problem in problems:

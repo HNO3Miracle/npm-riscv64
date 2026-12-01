@@ -102,6 +102,28 @@ commit_message="data(npm): update supported npm packages ($(date -u +%Y-%m-%d))"
 if [ "$dry_run" = "true" ]; then
   log "dry run: would create branch $branch in $target and open a PR for $target_path"
   git -C "$repository_dir" diff --stat -- "$target_path" || true
+
+  # Read-only readiness probe, so a rehearsal answers "would tomorrow's run work?"
+  # instead of only "can it generate a file?" The clone above already proved the token
+  # can read; these two ask about write access and pull request access.
+  can_push="$(GH_TOKEN="$token" gh api "repos/${target}" --jq '.permissions.push' 2>/dev/null || echo '')"
+  if [ "$can_push" = "true" ]; then
+    log "the token can push to $target"
+  elif [ -n "$can_push" ]; then
+    log "the token cannot push to $target (permissions.push=$can_push)"
+    printf '::warning::the token cannot push to %s - a real run fails at git push\n' "$target"
+  else
+    log "could not read the token's permissions on $target"
+    printf '::warning::could not read the token permissions on %s\n' "$target"
+  fi
+
+  if GH_TOKEN="$token" gh pr list --repo "$target" --limit 1 >/dev/null 2>&1; then
+    log "the token can read pull requests in $target"
+  else
+    log "the token cannot read pull requests in $target"
+    printf '::warning::the token cannot read pull requests in %s - a real run fails at gh pr create\n' "$target"
+  fi
+
   exit 0
 fi
 
@@ -147,11 +169,34 @@ body="$work/body.md"
   fi
 } > "$body"
 
-args=(pr create --repo "$target" --base "$base_branch" --head "$branch"
-      --title "$commit_message" --body-file "$body")
-if [ -n "$assignee" ]; then
-  args+=(--assignee "$assignee")
+# The pull request itself is the deliverable, so it is created with nothing but the
+# facts it cannot do without. Assignee, reviewers and label are applied afterwards, each
+# best effort: a login without access to the target repository, or a label the
+# repository does not define, must not cost the run its PR. Each failure is a
+# ::warning:: annotation on the run, so a wrong configuration is still visible.
+url="$(GH_TOKEN="$token" gh pr create --repo "$target" --base "$base_branch" --head "$branch" \
+  --title "$commit_message" --body-file "$body")"
+log "opened $url"
+number="${url##*/}"
+
+pr_edit() {
+  # pr_edit <flag> <value> <what>
+  if GH_TOKEN="$token" gh pr edit "$number" --repo "$target" "$1" "$2" >/dev/null 2>&1; then
+    log "$3 applied"
+  else
+    log "$3 not applied - check that it exists and can see $target"
+    printf '::warning::could not apply %s to %s (%s)\n' "$3" "$url" "$2"
+  fi
+}
+
+if [ -n "$label" ]; then
+  pr_edit --add-label "$label" "label $label"
 fi
+
+if [ -n "$assignee" ]; then
+  pr_edit --add-assignee "$assignee" "assignee $assignee"
+fi
+
 if [ -n "$reviewers" ]; then
   # Never request a review from the bot itself: gh refuses, and it makes no sense.
   cleaned=""
@@ -163,17 +208,10 @@ if [ -n "$reviewers" ]; then
     cleaned="${cleaned:+$cleaned,}$trimmed"
   done
   if [ -n "$cleaned" ]; then
-    args+=(--reviewer "$cleaned")
+    pr_edit --add-reviewer "$cleaned" "review request to $cleaned"
+  else
+    log "no reviewer left after removing the bot itself - none requested"
   fi
-fi
-
-url="$(GH_TOKEN="$token" gh "${args[@]}")"
-log "opened $url"
-
-if [ -n "$label" ]; then
-  # A missing label is not a failure: the target repository may not define it.
-  GH_TOKEN="$token" gh pr edit "${url##*/}" --repo "$target" --add-label "$label" >/dev/null 2>&1 || \
-    log "label '$label' not applied (the target repository may not define it)"
 fi
 
 if [ "$close_stale" = "true" ] && [ -n "$previous" ]; then

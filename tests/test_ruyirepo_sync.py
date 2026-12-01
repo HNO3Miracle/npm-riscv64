@@ -710,6 +710,35 @@ class WorkflowTests(unittest.TestCase):
                         f"{job_name}: checkout must not persist credentials",
                     )
 
+    def test_every_job_that_runs_a_repository_script_checks_it_out(self):
+        # A job that only downloads an artifact has no working tree: calling
+        # scripts/ruyirepo_pr.sh there dies with 127 ("No such file or directory").
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        for job_name, job in self.workflow()["jobs"].items():
+            uses_repo_script = any(
+                "scripts/" in str(step.get("run", "")) for step in self.steps_of(job)
+            )
+            if not uses_repo_script:
+                continue
+            checkouts = [
+                step for step in self.steps_of(job)
+                if str(step.get("uses", "")).startswith("actions/checkout")
+            ]
+            self.assertTrue(checkouts, f"{job_name} runs a repository script but never checks the repository out")
+
+    def test_every_script_a_job_runs_exists_in_this_repository(self):
+        # A renamed or mistyped path fails only inside the runner, with exit code 127.
+        import re
+
+        referenced = set()
+        for job in self.workflow()["jobs"].values():
+            for step in self.steps_of(job):
+                for match in re.finditer(r"scripts/([a-z0-9_]+\.[a-z]+)", str(step.get("run", ""))):
+                    referenced.add(f"scripts/{match.group(1)}")
+        self.assertTrue(referenced, "no script references found")
+        for path in sorted(referenced):
+            self.assertTrue((ROOT / path).is_file(), f"the workflow runs {path}, which does not exist")
+
     def test_the_pr_jobs_use_the_bot_token_and_the_pr_script(self):
         jobs = self.workflow()["jobs"]
         pr = jobs["pr"]
@@ -740,11 +769,15 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('branch="update-npm-$(date -u +%Y-%m-%dT%H-%M-%SZ)"', joined)
         self.assertNotIn("update-npm-${", joined)
 
-    def test_the_workflow_passes_the_source_repo_and_commit(self):
+    def test_the_workflow_passes_the_source_repo_branch_and_commit(self):
+        # The footer and the patch links must name the branch this run really read: a
+        # dispatch from a non-default branch would otherwise claim main with that
+        # branch's commit.
         jobs = self.workflow()["jobs"]
         for job_name in ("generate", "check"):
             joined = "\n".join(str(step.get("run", "")) for step in self.steps_of(jobs[job_name]))
             self.assertIn("--source-repo", joined, job_name)
+            self.assertIn('--source-branch "$GITHUB_REF_NAME"', joined, job_name)
             self.assertIn("--source-commit", joined, job_name)
 
     def test_the_pr_script_masks_the_token_and_announces_supersedes(self):
@@ -871,6 +904,7 @@ class PullRequestScriptTests(unittest.TestCase):
             "#!/usr/bin/env bash\n"
             f"printf '%s\\n' \"$*\" >> {self.gh_calls}\n"
             "if [ \"$1 $2\" = 'pr list' ]; then cat " f"{self.gh_list_answer}; exit 0; fi\n"
+            "if [ \"$1\" = 'api' ]; then printf 'true\\n'; exit 0; fi\n"
             "if [ \"$1 $2\" = 'pr create' ]; then printf 'https://github.com/o/r/pull/11\\n'; exit 0; fi\n"
             "exit 0\n",
             encoding="utf-8",
@@ -957,9 +991,35 @@ class PullRequestScriptTests(unittest.TestCase):
         self.assertNotIn("tok-value-123", proc.stdout, "the token reached the log")
         calls = self.gh_calls.read_text(encoding="utf-8").splitlines()
         create = [c for c in calls if c.startswith("pr create")][0]
-        self.assertIn("--assignee CannedFish", create)
-        self.assertIn("--reviewer CannedFish", create)
-        self.assertNotIn("bot-account", create.split("--reviewer")[1].split("--")[0])
+        # The PR is created with the minimum it needs; the attributes are applied after,
+        # so a login that cannot see the target repository does not cost the run its PR.
+        self.assertNotIn("--assignee", create)
+        self.assertNotIn("--reviewer", create)
+        edits = "\n".join(c for c in calls if c.startswith("pr edit"))
+        self.assertIn("--add-assignee CannedFish", edits)
+        self.assertIn("--add-label automation/npm-sync", edits)
+        reviewer_line = [c for c in edits.splitlines() if "--add-reviewer" in c][0]
+        self.assertIn("CannedFish", reviewer_line)
+        self.assertNotIn("bot-account", reviewer_line)
+
+    def test_a_misconfigured_reviewer_does_not_cost_the_run_its_pr(self):
+        # The stub gh fails every `pr edit`, the way GitHub does for a login that lacks
+        # access to the target repository.
+        gh = self.root / "bin" / "gh"
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' \"$*\" >> " + str(self.gh_calls) + "\n"
+            "if [ \"$1 $2\" = 'pr list' ]; then cat " + str(self.gh_list_answer) + "; exit 0; fi\n"
+            "if [ \"$1 $2\" = 'pr create' ]; then printf 'https://github.com/o/r/pull/11\\n'; exit 0; fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        proc = self.run_script("new content\n")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("opened https://github.com/o/r/pull/11", proc.stdout)
+        self.assertIn("::warning::could not apply", proc.stdout)
+        self.assertIn("update-npm-2026-11-30T03-00-00Z", self.branches())
 
     def test_an_open_previous_pr_is_named_as_superseded(self):
         self.gh_list_answer.write_text(
@@ -999,7 +1059,33 @@ class PullRequestScriptTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("dry run", proc.stdout)
         self.assertEqual(self.branches(), ["main"])
-        self.assertFalse(self.gh_calls.exists())
+        calls = self.gh_calls.read_text(encoding="utf-8") if self.gh_calls.exists() else ""
+        self.assertFalse([c for c in calls.splitlines() if c.startswith("pr create")])
+        self.assertFalse([c for c in calls.splitlines() if c.startswith("pr edit")])
+
+    def test_a_dry_run_probes_whether_the_token_could_push(self):
+        # A rehearsal should answer "would tomorrow's run work?", not only "can it
+        # generate a file": read-only probes for write and pull request access.
+        proc = self.run_script("new content\n", "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("the token can push to target", proc.stdout)
+        self.assertIn("the token can read pull requests in target", proc.stdout)
+
+    def test_a_dry_run_without_push_access_says_so(self):
+        gh = self.root / "bin" / "gh"
+        gh.write_text(
+            "#!/usr/bin/env bash\n"
+            "printf '%s\\n' \"$*\" >> " + str(self.gh_calls) + "\n"
+            "if [ \"$1\" = 'api' ]; then printf 'false\\n'; exit 0; fi\n"
+            "if [ \"$1 $2\" = 'pr list' ]; then cat " + str(self.gh_list_answer) + "; exit 0; fi\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+        proc = self.run_script("new content\n", "--dry-run")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("the token cannot push to target (permissions.push=false)", proc.stdout)
+        self.assertIn("::warning::the token cannot push to target", proc.stdout)
 
     def test_a_missing_bot_identity_stops_before_touching_the_repository(self):
         (self.source_dir / "npm.md").write_text("new content\n", encoding="utf-8")
@@ -1072,13 +1158,28 @@ class AnnotationTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
-    def run_cli(self, *args: str) -> subprocess.CompletedProcess:
+    def run_cli(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run(
             [sys.executable, str(ROOT / "scripts/ruyirepo_sync.py"), *args],
             capture_output=True,
             text=True,
             timeout=120,
+            env=None if env is None else {**os.environ, **env},
         )
+
+    def npm_stub(self, root: Path, body: str, exit_code: int) -> dict:
+        """A PATH with a fake ``npm`` that answers however the test needs."""
+        bin_dir = root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        npm = bin_dir / "npm"
+        npm.write_text(
+            "#!/usr/bin/env bash\n"
+            f"printf '%s\\n' {body!r}\n"
+            f"exit {exit_code}\n",
+            encoding="utf-8",
+        )
+        npm.chmod(0o755)
+        return {"PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
 
     def test_it_writes_the_two_files_and_a_report(self):
         with tempfile.TemporaryDirectory() as work:
@@ -1095,6 +1196,24 @@ class CliTests(unittest.TestCase):
             report = json.loads((out / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(report["riscv64_rows"], 3)
             self.assertEqual(report["registry"], None)
+
+    def test_a_run_that_would_publish_nothing_refuses_instead(self):
+        # If the registry answers "not published" for every recipe, an empty list would
+        # delete every row in both target repositories. That is almost certainly a
+        # mirror problem, so the run stops and writes nothing.
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            out = root / "out"
+            env = self.npm_stub(root, '{"error":{"code":"E404","summary":"not found"}}', 1)
+            proc = self.run_cli(
+                "--out-dir", str(out),
+                "--updated-at", str(FIXED_STAMP),
+                "--npm-cache", str(root / "cache"),
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("refusing to publish an empty riscv64 list", proc.stderr)
+            self.assertFalse((out / "npm.json").exists())
 
     def test_a_missing_target_file_means_the_pr_would_create_it(self):
         # The workflow clones a repository where npm.json may not exist yet; that is the
