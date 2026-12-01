@@ -29,7 +29,10 @@ published lists show that this project is alive. A PR whose body says
 `No package changes - updated_at only` is exactly that and needs no review of the data.
 
 When a run finds no difference at all (a rerun within the same minute), it stops
-instead of opening a branch with no commits - GitHub refuses such a PR.
+instead of opening a branch with no commits - GitHub refuses such a PR. A file the
+target repository does not have yet counts as a change, not as "no difference": it
+is staged before the comparison, because `git diff` alone cannot see an untracked
+file and would have reported the first run as a no-op.
 
 ### The push check
 

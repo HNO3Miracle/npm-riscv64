@@ -876,22 +876,13 @@ class PullRequestScriptTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
 
-        # A bare "target repository" holding data/npm.md on main.
-        self.bare = self.root / "target.git"
-        seed = self.root / "seed"
-        seed.mkdir()
-        (seed / "data").mkdir()
-        (seed / "data" / "npm.md").write_text("old content\n", encoding="utf-8")
-        for argv in (
-            ["git", "init", "--quiet", "--bare", str(self.bare)],
-            ["git", "-C", str(seed), "init", "--quiet", "-b", "main"],
-            ["git", "-C", str(seed), "add", "-A"],
-            ["git", "-C", str(seed), "-c", "user.name=seed", "-c", "user.email=seed@example.com",
-             "commit", "--quiet", "-m", "seed"],
-            ["git", "-C", str(seed), "remote", "add", "origin", str(self.bare)],
-            ["git", "-C", str(seed), "push", "--quiet", "origin", "main"],
-        ):
-            subprocess.run(argv, check=True, capture_output=True)
+        # Two bare "target repositories": one already has data/npm.md, one has never
+        # heard of it - the ordinary first run.
+        self.bare = self.make_bare("target", {"data/npm.md": "old content\n"})
+        self.bare_absent = self.make_bare("fresh", {"README.md": "# fresh\n"})
+        self.bare_ignoring = self.make_bare(
+            "ignoring", {"README.md": "# fresh\n", ".gitignore": "data/\n"}
+        )
 
         # A stub gh: records every call, answers pr list from a file, pr create with a URL.
         self.gh_calls = self.root / "gh-calls.txt"
@@ -916,7 +907,28 @@ class PullRequestScriptTests(unittest.TestCase):
         self.body = self.root / "body.md"
         self.body.write_text("body\n", encoding="utf-8")
 
-    def run_script(self, content: str, *extra: str) -> subprocess.CompletedProcess:
+    def make_bare(self, name: str, files: dict[str, str]) -> Path:
+        """A bare repository named ``name`` whose main branch holds ``files``."""
+        bare = self.root / f"{name}.git"
+        seed = self.root / f"seed-{name}"
+        seed.mkdir()
+        for path, content in files.items():
+            target = seed / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        for argv in (
+            ["git", "init", "--quiet", "--bare", str(bare)],
+            ["git", "-C", str(seed), "init", "--quiet", "-b", "main"],
+            ["git", "-C", str(seed), "add", "-A"],
+            ["git", "-C", str(seed), "-c", "user.name=seed", "-c", "user.email=seed@example.com",
+             "commit", "--quiet", "-m", "seed"],
+            ["git", "-C", str(seed), "remote", "add", "origin", str(bare)],
+            ["git", "-C", str(seed), "push", "--quiet", "origin", "main"],
+        ):
+            subprocess.run(argv, check=True, capture_output=True)
+        return bare
+
+    def run_script(self, content: str, *extra: str, target: str = "target") -> subprocess.CompletedProcess:
         (self.source_dir / "npm.md").write_text(content, encoding="utf-8")
         env = {
             "PATH": f"{self.root / 'bin'}:{Path('/usr/bin')}:/bin",
@@ -932,7 +944,7 @@ class PullRequestScriptTests(unittest.TestCase):
         return subprocess.run(
             [
                 "bash", str(self.SCRIPT),
-                "--target", "target",
+                "--target", target,
                 "--path", "data/npm.md",
                 "--file", "npm.md",
                 "--source-dir", str(self.source_dir),
@@ -947,12 +959,31 @@ class PullRequestScriptTests(unittest.TestCase):
             timeout=120,
         )
 
-    def branches(self) -> list[str]:
+    def branches(self, bare: Path | None = None) -> list[str]:
         out = subprocess.run(
-            ["git", "-C", str(self.bare), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
+            ["git", "-C", str(bare or self.bare), "for-each-ref", "--format=%(refname:short)", "refs/heads"],
             capture_output=True, text=True, check=True,
         )
         return out.stdout.split()
+
+    def test_a_file_the_target_repository_does_not_have_yet_is_created(self):
+        # The ordinary first run: the file is absent, so the change is an untracked file.
+        # `git diff` does not see those, which made a real dispatch report "no diff" and
+        # open no PR at all.
+        proc = self.run_script("new content\n", target="fresh")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("creating data/npm.md", proc.stdout)
+        self.assertIn("update-npm-2026-11-30T03-00-00Z", self.branches(self.bare_absent))
+        self.assertEqual(
+            subprocess.run(
+                ["git", "-C", str(self.bare_absent), "show",
+                 "refs/heads/update-npm-2026-11-30T03-00-00Z:data/npm.md"],
+                capture_output=True, text=True, check=True,
+            ).stdout,
+            "new content\n",
+        )
+        create = [c for c in self.gh_calls.read_text(encoding="utf-8").splitlines() if c.startswith("pr create")]
+        self.assertTrue(create)
 
     def test_identical_content_opens_nothing(self):
         proc = self.run_script("old content\n")
@@ -1086,6 +1117,12 @@ class PullRequestScriptTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("the token cannot push to target (permissions.push=false)", proc.stdout)
         self.assertIn("::warning::the token cannot push to target", proc.stdout)
+
+    def test_a_target_repository_that_ignores_the_data_directory_says_so(self):
+        proc = self.run_script("new content\n", target="ignoring")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("ignores data/npm.md", proc.stderr)
+        self.assertEqual(self.branches(self.bare_ignoring), ["main"])
 
     def test_a_missing_bot_identity_stops_before_touching_the_repository(self):
         (self.source_dir / "npm.md").write_text("new content\n", encoding="utf-8")
