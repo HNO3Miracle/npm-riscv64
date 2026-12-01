@@ -86,7 +86,7 @@ python3 scripts/ruyirepo_sync.py --out-dir .dsh/tmp/sync \
 ```
 
 Rehearse a PR against a fork by pointing `RUYI_SYNC_TARGET_HOME` /
-`RUYI_SYNC_TARGET_REPO` at it and dispatching the workflow with `dry-run: true`
+`RUYI_SYNC_TARGET_REPO` at it and dispatching the workflow with `dry_run: true`
 first. `scripts/ruyirepo_pr.sh --dry-run` prints the branch name, the diffstat and
 stops.
 
@@ -94,9 +94,9 @@ Dispatch inputs:
 
 | input | default | meaning |
 | --- | --- | --- |
-| `dry-run` | `false` | generate and compare, print, but push nothing |
+| `dry_run` | `false` | generate and compare, print, but push nothing |
 | `target` | `both` | `home`, `repo` or `both` |
-| `close-stale` | `false` | close the bot's previous unmerged PR after opening this one |
+| `close_stale` | `false` | close the bot's previous unmerged PR after opening this one (the script's own flag is `--close-stale`) |
 
 ## What the generator decides
 
@@ -127,7 +127,7 @@ Dispatch inputs:
 | `Registry check failed (entries kept unchecked)` | the lookup could not answer (network, credentials, npm cache); the rows were kept - fix the lookup, do not edit the file |
 | `jsons: invalid` / a red schema message | never merged: the generator refuses to write an invalid document at all |
 | the file is missing in the target repository | first run: the PR creates it, and the body says so |
-| PRs piling up | expected: one a day, and the body names the one it supersedes. `close-stale` closes the previous one when you want a single open PR |
+| PRs piling up | expected: one a day, and the body names the one it supersedes. `close_stale` closes the previous one when you want a single open PR |
 
 ## Changing the shape
 

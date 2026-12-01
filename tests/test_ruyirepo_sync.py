@@ -18,6 +18,7 @@ decided here:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -752,6 +753,79 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("supersedes #", text)
         self.assertIn("--close-stale", text)
 
+
+    def test_no_job_condition_uses_a_context_a_job_if_cannot_see(self):
+        # GitHub rejected the whole workflow with "Unrecognized named-value: 'matrix'"
+        # because the pr job's `if:` mentioned matrix.name. A job-level if can only see
+        # github, needs, vars, inputs and always()/success()-style functions.
+        forbidden = ("matrix", "env.", "env[", "secrets.", "steps.", "runner.", "strategy")
+        for job_name, job in self.workflow()["jobs"].items():
+            condition = str(job.get("if", ""))
+            for token in forbidden:
+                self.assertNotIn(token, condition, f"{job_name}: '{token}' cannot appear in a job-level if")
+
+    def test_the_pr_matrix_is_data_handed_over_by_the_plan_job(self):
+        jobs = self.workflow()["jobs"]
+        pr = jobs["pr"]
+        self.assertEqual(pr["strategy"]["matrix"], "${{ fromJSON(needs.plan.outputs.matrix) }}")
+        self.assertIn("plan", pr["needs"])
+        self.assertEqual(jobs["plan"]["outputs"]["matrix"], "${{ steps.pick.outputs.matrix }}")
+
+    def test_the_plan_snippet_emits_the_matrix(self):
+        import yaml
+
+        workflow = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        run = [s for s in workflow["jobs"]["plan"]["steps"] if s.get("id") == "pick"][0]["run"]
+        for target, expected in (("both", ["home", "repo"]), ("home", ["home"]), ("repo", ["repo"]), ("", ["home", "repo"])):
+            with tempfile.TemporaryDirectory() as work:
+                out = Path(work) / "gh-output"
+                env = dict(
+                    os.environ,
+                    TARGET_HOME="RuyiRepo/RuyiRepo.github.io",
+                    TARGET_REPO="RuyiRepo/ruyirepo",
+                    GITHUB_OUTPUT=str(out),
+                )
+                proc = subprocess.run(
+                    ["bash", "-c", run.replace("${{ inputs.target }}", target)],
+                    env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                line = out.read_text(encoding="utf-8").strip()
+                self.assertTrue(line.startswith("matrix="), line)
+                matrix = json.loads(line.split("=", 1)[1])
+                self.assertEqual([entry["name"] for entry in matrix["include"]], expected)
+                self.assertEqual(len({entry["file"] for entry in matrix["include"]}), len(expected))
+                for entry in matrix["include"]:
+                    self.assertIn("repo", entry)
+                    self.assertTrue(entry["repo"].endswith(".github.io") or entry["repo"].endswith("ruyirepo"))
+
+    def test_this_workflow_has_no_write_access_to_its_own_repository(self):
+        # Every push goes through the bot's PAT to *other* repositories; the GITHUB_TOKEN
+        # here must never be able to write this one.
+        permissions = self.workflow()["permissions"]
+        self.assertEqual(permissions, {"contents": "read"})
+
+    def test_every_input_reference_names_a_declared_input(self):
+        # `inputs.dry-run` parses as `inputs.dry - run`: a hyphen needs bracket syntax,
+        # and the dotted form broke this file once. Underscored ids keep it impossible.
+        import re
+
+        import yaml
+
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        workflow = yaml.safe_load(text)
+        dispatch = (workflow.get("on") or workflow.get(True))["workflow_dispatch"]
+        declared = set(dispatch["inputs"])
+        for line in text.splitlines():
+            for expression in re.findall(r"\$\{\{(.+?)\}\}", line):
+                for name in re.findall(r"\binputs\.([^\s.()]+)", expression):
+                    self.assertIn(name, declared, f"undeclared input reference: inputs.{name}")
+                    self.assertNotIn("-", name)
+
+    def test_pyyaml_is_probed_before_it_is_installed(self):
+        # A bare `pip install` fails on a PEP 668 image ("externally-managed-environment").
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("python3 -c 'import yaml' || python3 -m pip install --quiet pyyaml", text)
 
 class PullRequestScriptTests(unittest.TestCase):
     """The PR script, run against a local bare repository and a stub ``gh``.

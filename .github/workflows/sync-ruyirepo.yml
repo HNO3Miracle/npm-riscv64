@@ -24,7 +24,7 @@ on:
     - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
-      dry-run:
+      dry_run:
         description: 'Generate and compare, but do not push or open a PR'
         type: boolean
         default: false
@@ -33,7 +33,7 @@ on:
         type: choice
         options: [both, home, repo]
         default: both
-      close-stale:
+      close_stale:
         description: 'Close the previous unmerged PR after opening the new one'
         type: boolean
         default: false
@@ -70,8 +70,8 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Install PyYAML
-        run: python3 -m pip install --quiet pyyaml
+      - name: Make sure PyYAML is available
+        run: python3 -c 'import yaml' || python3 -m pip install --quiet pyyaml
 
       - name: Generate npm.json and npm.md
         id: gen
@@ -109,29 +109,63 @@ jobs:
           path: sync-out
           if-no-files-found: error
 
+  plan:
+    name: Decide which repositories to update
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - name: Pick the targets
+        id: pick
+        run: |
+          set -euo pipefail
+          # The matrix cannot be chosen by the pr job's own `if:` - a job-level if
+          # cannot see `matrix`, and referencing it makes the whole file invalid.
+          # So the choice is data: this job prints the matrix the pr job will use.
+          python3 - "${{ inputs.target }}" >> "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import os
+          import sys
+
+          target = (sys.argv[1] or "both").strip() or "both"
+
+          entries = [
+              {
+                  "name": "home",
+                  "repo": os.environ["TARGET_HOME"],
+                  "path": "src/data/npm.json",
+                  "file": "npm.json",
+                  "body": "pr-body-home.md",
+              },
+              {
+                  "name": "repo",
+                  "repo": os.environ["TARGET_REPO"],
+                  "path": "data/npm.md",
+                  "file": "npm.md",
+                  "body": "pr-body-repo.md",
+              },
+          ]
+          by_name = {entry["name"]: entry for entry in entries}
+          if target in by_name:
+              chosen = [by_name[target]]
+          elif target == "both":
+              chosen = entries
+          else:
+              sys.exit(f"unknown target: {target}")
+          print("matrix=" + json.dumps({"include": chosen}))
+          PY
+
   pr:
     name: Open the PR in ${{ matrix.name }}
-    needs: generate
-    if: |
-      github.event_name != 'push' &&
-      (github.event_name == 'schedule' ||
-       inputs.target == 'both' || inputs.target == matrix.name)
+    needs: [generate, plan]
+    if: github.event_name != 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: home
-            repo: ${{ vars.RUYI_SYNC_TARGET_HOME || 'RuyiRepo/RuyiRepo.github.io' }}
-            path: src/data/npm.json
-            file: npm.json
-            body: pr-body-home.md
-          - name: repo
-            repo: ${{ vars.RUYI_SYNC_TARGET_REPO || 'RuyiRepo/ruyirepo' }}
-            path: data/npm.md
-            file: npm.md
-            body: pr-body-repo.md
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -163,10 +197,10 @@ jobs:
                 --file "${{ matrix.file }}" --source-dir sync-out
                 --body "sync-out/${{ matrix.body }}" --branch "$branch"
                 --label automation/npm-sync)
-          if [ "${{ inputs.close-stale }}" = "true" ]; then
+          if [ "${{ inputs.close_stale }}" = "true" ]; then
             args+=(--close-stale)
           fi
-          if [ "${{ inputs.dry-run }}" = "true" ]; then
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
             args+=(--dry-run)
           fi
           bash scripts/ruyirepo_pr.sh "${args[@]}"
@@ -182,8 +216,8 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Install PyYAML
-        run: python3 -m pip install --quiet pyyaml
+      - name: Make sure PyYAML is available
+        run: python3 -c 'import yaml' || python3 -m pip install --quiet pyyaml
 
       - name: Compare against both target repositories (read-only)
         id: compare
