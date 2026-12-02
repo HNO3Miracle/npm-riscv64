@@ -12,9 +12,35 @@ fi
 
 node-gyp rebuild
 
-# Stage the freshly built addon where node-gyp-build looks for it on riscv64.
+# Which C library this job builds for. The prebuild's *file name* carries it
+# (bufferutil.glibc.node / bufferutil.musl.node): node-gyp-build resolves the libc from
+# the name tags, and an untagged file would match both libcs - a musl consumer would
+# load a glibc binary and fail at load time (D43/V4).
+libc="${RISCV_LIBC:-glibc}"
+case "$libc" in
+  glibc) loader_marker="libc.so.6" ;;
+  musl) loader_marker="libc.musl" ;;
+  *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;
+esac
+
 mkdir -p prebuilds/linux-riscv64
-cp build/Release/bufferutil.node prebuilds/linux-riscv64/bufferutil.node
+artifact="prebuilds/linux-riscv64/bufferutil.$libc.node"
+cp build/Release/bufferutil.node "$artifact"
+
+# The build image and the ABI have to agree, and this is the cheapest place to notice
+# that they do not: a glibc toolchain asked to build for musl would otherwise ship the
+# glibc binary under a musl name, which fails only on a consumer's machine.
+links="$(ldd "$artifact" 2>/dev/null || true)"
+case "$links" in
+  *"statically linked"*|*"Not a dynamic executable"*)
+    echo "[build] $artifact is statically linked (no C library dependency)" ;;
+  *)
+    printf '%s' "$links" | grep -q "$loader_marker" \
+      || { echo "ERROR: $artifact does not link against $loader_marker" >&2
+           printf '%s\n' "$links" >&2
+           echo "  the build image is not a $libc image (RISCV_LIBC=$libc)" >&2
+           exit 1; } ;;
+esac
 
 ls -l prebuilds/linux-riscv64/
-file prebuilds/linux-riscv64/bufferutil.node
+file "$artifact"

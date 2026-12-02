@@ -30,14 +30,25 @@ upstream:
 # on riscv64 (see .dsh/plan.md D26).
 toolchain: cross
 
+# Two C libraries, which for napi-rs means two platform packages: upstream's loader
+# picks @rolldown/binding-linux-riscv64-gnu or -musl by `isMusl()` (measured: the
+# 1.3.3 wrapper has an explicit riscv64 branch for both), so shipping only one would
+# leave half the riscv64 consumers without a binding.
+#
+# Each ABI keeps its own directory. That is what makes a *merged* tree publishable: the
+# publish job puts every variant's tree in one workspace, and the publish step packs a
+# directory wholesale - two bindings in one directory would ship both binaries inside
+# both packages.
+variants: [glibc, musl]
 artifacts:
-  path: out/binding/*.node
+  glibc: out/binding-glibc/*.node
+  musl: out/binding-musl/*.node
 
 npm_publish:
   - role: binding
     name: "@rolldown/binding-linux-riscv64-gnu"
     version: 1.3.3
-    dir: out/binding
+    dir: out/binding-glibc
     os: linux
     cpu: riscv64
     libc: glibc
@@ -59,6 +70,23 @@ npm_publish:
     # Basic credentials: base64 of "user:password" (see bufferutil for why).
     auth: basic
 
+  - role: binding
+    name: "@rolldown/binding-linux-riscv64-musl"
+    version: 1.3.3
+    dir: out/binding-musl
+    os: linux
+    cpu: riscv64
+    libc: musl
+    main: rolldown-binding.linux-riscv64-musl.node
+    engines:
+      node: ^20.19.0 || >=22.12.0
+    manifest_shape: template
+    manifest_template: templates/package.json
+    readme: templates/README.md
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
   - role: main
     name: rolldown
     version: 1.3.3
@@ -70,8 +98,13 @@ npm_publish:
     # only adds the optional dependency below and points publishConfig.registry at
     # the mirror, so upstream's 16 platform packages survive untouched.
     manifest_shape: upstream
+    # Both platform packages are optional dependencies, exactly as upstream's own
+    # wrapper lists one per target: npm installs the ones whose os/cpu/libc match, so a
+    # glibc consumer gets -gnu and a musl consumer gets -musl without any choice being
+    # made here.
     optional_dependencies:
       - "@rolldown/binding-linux-riscv64-gnu"
+      - "@rolldown/binding-linux-riscv64-musl"
 
 # Hardware verification (.dsh/plan.md D41): where a run on real riscv64 silicon
 # installs from. This is the *read* side and is deliberately separate from

@@ -10,6 +10,9 @@
 # there is no separate native binding package here: one publish target is
 # enough.
 #
+# It is built for two C libraries (glibc and musl) and both prebuilds ship in
+# that one package, told apart by their file name - see `variants` below.
+#
 # What gets published is upstream's own tarball plus one directory: the riscv64
 # prebuild this recipe builds. Upstream's six platform prebuilds stay exactly as
 # they are, so every consumer - riscv64 or not - installs upstream's package layout
@@ -19,8 +22,19 @@ upstream:
   repo: https://github.com/websockets/bufferutil
   ref: v4.2.0
 
+# Two ABIs, two files. node-gyp-build learns the C library from the *file name*
+# (prebuilds/linux-riscv64/bufferutil.glibc.node / bufferutil.musl.node), not from a
+# directory suffix: its directory parser accepts exactly two segments
+# ("linux-riscv64-musl/" would be ignored entirely), while the tags after the name are
+# matched by specificity (D43/V4, measured).
+#
+# An untagged file is what not to do: it matches *every* libc, so a musl consumer would
+# load the glibc binary and fail at load time. Both files are tagged, and a version of
+# this package therefore no longer carries "bufferutil.node".
+variants: [glibc, musl]
 artifacts:
-  path: prebuilds/linux-riscv64/*.node
+  glibc: prebuilds/linux-riscv64/*.glibc.node
+  musl: prebuilds/linux-riscv64/*.musl.node
 
 npm_publish:
   - role: main
@@ -47,6 +61,8 @@ npm_publish:
     manifest_shape: upstream
     # The riscv64 increment: staged by commands/build, copied into the upstream
     # package by the publish step (the whole directory, so nothing else may be in it).
+    # Each variant job stages one file; the publish job merges both trees first, so this
+    # directory ends up holding one prebuild per declared ABI.
     overlay:
       - prebuilds/linux-riscv64
 

@@ -8,7 +8,15 @@
 set -euo pipefail
 
 pkg=bufferutil
-artifact="prebuilds/linux-riscv64/$pkg.node"
+# This job built one ABI; the artifact it staged is named after it, and the assertions
+# below are about that one file. The published package carries one such file per ABI.
+libc="${RISCV_LIBC:-glibc}"
+artifact="prebuilds/linux-riscv64/$pkg.$libc.node"
+case "$libc" in
+  glibc) loader_marker="libc.so.6" ;;
+  musl) loader_marker="libc.musl" ;;
+  *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;
+esac
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -40,13 +48,26 @@ echo "== riscv64 prebuild: $artifact"
 file "$artifact"
 file "$artifact" | grep -Eqi 'risc-?v' || fail "artifact is not a RISC-V object"
 
+# The file this ABI ships has to be the C library it was named for. The host asserted
+# that the test image is a $libc runtime before the build started; this asserts that the
+# *artifact* is, which is the half a wrong build image would fake.
+links="$(ldd "$artifact" 2>/dev/null || true)"
+case "$links" in
+  *"statically linked"*|*"Not a dynamic executable"*)
+    echo "[test] statically linked: no C library dependency to check" ;;
+  *)
+    printf '%s' "$links" | grep -q "$loader_marker" \
+      || { printf '%s\n' "$links" >&2
+           fail "$artifact does not link against $loader_marker (it is not a $libc binary)" ; } ;;
+esac
+
 # The overlay copies the whole prebuilds/linux-riscv64 directory into the upstream
 # package, so anything else that lands here is published too: exactly one file,
 # named the way node-gyp-build expects it.
 shipped=("prebuilds/linux-riscv64"/*)
 [ "${#shipped[@]}" -eq 1 ] || fail "prebuilds/linux-riscv64 holds ${#shipped[@]} entries, the overlay must add exactly one file"
 [ -f "${shipped[0]}" ] || fail "the overlay must hold a file, got ${shipped[0]}"
-[ "$(basename "${shipped[0]}")" = "$pkg.node" ] || fail "expected $pkg.node, got $(basename "${shipped[0]}")"
+[ "$(basename "${shipped[0]}")" = "$pkg.$libc.node" ] || fail "expected $pkg.$libc.node, got $(basename "${shipped[0]}")"
 
 # A consumer installs from a registry, where build/ does not exist: node-gyp-build
 # must then resolve the prebuild this recipe publishes instead of compiling.
@@ -55,12 +76,19 @@ if [ -d build ]; then
   trap 'mv build.hidden build' EXIT
 fi
 
-node - <<'EOF'
+node - "$libc" <<'EOF'
 const assert = require('node:assert');
+const [, , libc] = process.argv;
 const resolved = require('node-gyp-build').path(__dirname);
 assert.ok(
   resolved.includes('prebuilds/linux-riscv64'),
   `expected the riscv64 prebuild, got: ${resolved}`
+);
+// The tag is what a consumer's loader selects on, so it has to be this ABI's own file:
+// a shared or wrongly tagged name would hand the glibc binary to a musl install.
+assert.ok(
+  resolved.endsWith(`bufferutil.${libc}.node`),
+  `expected bufferutil.${libc}.node, got: ${resolved}`
 );
 
 const { mask, unmask } = require(resolved);

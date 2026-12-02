@@ -182,30 +182,46 @@ command, so no recipe is rebuilt, while recipe changes always rebuild. See
 
 ## Container images
 
-There are two, matching the `toolchain:` value of a recipe:
+There are four, matching the **(toolchain, ABI)** pair a recipe builds for - a recipe
+that declares `variants: [glibc, musl]` needs both:
 
 | image | used by | contents |
 | --- | --- | --- |
-| `npm-riscv64-toolchain:riscv64` | `native` recipes (default) | riscv64 base, node, node-gyp, native build tools |
-| `npm-riscv64-toolchain:cross` | `cross` recipes | amd64 base, pinned rust toolchain + `riscv64-linux-gnu` gcc, cross linker env |
+| `npm-riscv64-toolchain:riscv64` | `native` glibc (default) | riscv64 Debian base, node, node-gyp, native build tools |
+| `npm-riscv64-toolchain:musl` | `native` musl | riscv64 Alpine base, node, build-base; **the runtime a musl artifact is tested in** |
+| `npm-riscv64-toolchain:cross` | `cross` glibc | amd64 base, pinned rust toolchain + `riscv64-linux-gnu` gcc, cross linker env |
+| `npm-riscv64-toolchain:cross-musl` | `cross` musl | the same, plus the `riscv64-linux-musl` toolchain (`MUSL_CROSS=1`) |
 
-A cross recipe builds in the first image's amd64 counterpart and *tests* in the
-riscv64 one, so the artifact is still executed on the target CPU. Neither image is
-built on every run: build them once, publish them, and let CI pull them.
+A cross recipe builds in its amd64 image and *tests* in the riscv64 runtime of the ABI
+it built, so the artifact is still executed on the target CPU with the loader it links
+against. That pairing is not a convention the workflow hopes for: the action asks the
+test image which libc it provides and fails the job when the answer is not this job's
+variant, before anything is built. Neither image is built on every run: build them
+once, publish them, and let CI pull them.
 
 ```bash
 # local builds (the riscv64 one needs qemu binfmt, or docker buildx --platform)
 docker build --platform linux/riscv64 \
   -f docker/riscv64-toolchain.Dockerfile \
   -t ghcr.io/<owner>/npm-riscv64-toolchain:riscv64 .
+docker build --platform linux/riscv64 \
+  -f docker/riscv64-musl.Dockerfile \
+  -t ghcr.io/<owner>/npm-riscv64-toolchain:musl .
 docker build --platform linux/amd64 \
   -f docker/riscv64-cross.Dockerfile \
   -t ghcr.io/<owner>/npm-riscv64-toolchain:cross .
+# the same Dockerfile, with the musl cross toolchain added
+docker build --platform linux/amd64 \
+  -f docker/riscv64-cross.Dockerfile \
+  --build-arg MUSL_CROSS=1 \
+  -t ghcr.io/<owner>/npm-riscv64-toolchain:cross-musl .
 
 # publish them (needs a token with write:packages)
 echo "$GH_TOKEN" | docker login ghcr.io -u <owner> --password-stdin
 docker push ghcr.io/<owner>/npm-riscv64-toolchain:riscv64
+docker push ghcr.io/<owner>/npm-riscv64-toolchain:musl
 docker push ghcr.io/<owner>/npm-riscv64-toolchain:cross
+docker push ghcr.io/<owner>/npm-riscv64-toolchain:cross-musl
 ```
 
 `ghcr.io/<owner>/...` must be lowercase, so `RuyiRepo` becomes `ruyirepo`. The
@@ -213,10 +229,10 @@ docker push ghcr.io/<owner>/npm-riscv64-toolchain:cross
 (`Actions -> build toolchain images -> Run workflow`); run it again whenever a
 `docker/*.Dockerfile` changes.
 
-CI resolves the build image as `vars.RISCV_IMAGE` when set, otherwise
-`ghcr.io/${{ github.repository_owner }}/npm-riscv64-toolchain:riscv64`, and the
-cross image as `vars.RISCV_CROSS_IMAGE` or (from a custom `RISCV_IMAGE`) the same
-repository with the `:cross` tag. Both are pulled before the build; the cross image
+CI resolves the build image from the job's (toolchain, ABI): `vars.RISCV_IMAGE`
+(glibc) or `vars.RISCV_MUSL_IMAGE` (musl) for native, `vars.RISCV_CROSS_IMAGE` /
+`vars.RISCV_MUSL_CROSS_IMAGE` for cross, each falling back to the matching tag in
+`ghcr.io/${{ github.repository_owner }}/npm-riscv64-toolchain`. Both are pulled before the build; the cross image
 only by the jobs that use it. It only authenticates when a `GHCR_TOKEN` secret is set: a public
 package pulls anonymously, and logging in with the wrong token turns a public image
 into `403 Forbidden` (docker never falls back to anonymous once credentials exist).

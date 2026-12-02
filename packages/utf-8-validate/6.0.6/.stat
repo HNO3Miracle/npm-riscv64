@@ -9,16 +9,22 @@
 # The addon is N-API (src/validation.cc ends with NAPI_MODULE), so one build serves
 # every supported Node version - no per-ABI prebuild variants are needed.
 #
-# Upstream also publishes a musl build for linux-x64. riscv64 is glibc here (the
-# toolchain image is glibc, and this recipe targets gnu only), so no .musl file is
-# published for our platform.
+# Upstream also publishes a musl build for linux-x64, so the layout for two libcs on
+# one platform is not new to this package - what is new is doing it for riscv64. Both
+# prebuilds ship in the one package, told apart by the file-name tags `variants` declares.
 
 upstream:
   repo: https://github.com/websockets/utf-8-validate
   ref: v6.0.6
 
+# Two ABIs, two files, same directory: node-gyp-build reads the C library from the file
+# name (utf-8-validate.glibc.node / utf-8-validate.musl.node), not from a directory
+# suffix, which it would ignore (D43/V4). An untagged file matches both libcs, which is
+# how a musl install would end up loading the glibc binary.
+variants: [glibc, musl]
 artifacts:
-  path: prebuilds/linux-riscv64/*.node
+  glibc: prebuilds/linux-riscv64/*.glibc.node
+  musl: prebuilds/linux-riscv64/*.musl.node
 
 npm_publish:
   - role: main
@@ -37,6 +43,8 @@ npm_publish:
       url: https://registry.npmjs.org/utf-8-validate/-/utf-8-validate-6.0.6.tgz
       integrity: sha512-q3l3P9UtEEiAHcsgsqTgf9PPjctrDWoIXW3NpOHFdRDbLvu4DLIcxHangJ4RLrWkBcKjmcs/6NkerI8T/rE4LA==
     manifest_shape: upstream
+    # One variant job stages one prebuild; the publish job merges the trees, so this
+    # directory ships one file per declared ABI.
     overlay:
       - prebuilds/linux-riscv64
 

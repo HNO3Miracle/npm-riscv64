@@ -268,7 +268,7 @@ setup_auth "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
 publish_pkg <<'PUBLISH_SPEC'
 {
   "cpu": "riscv64",
-  "dir": "out/binding",
+  "dir": "out/binding-glibc",
   "engines": {
     "node": "^20.19.0 || >=22.12.0"
   },
@@ -329,12 +329,75 @@ PUBLISH_SPEC
 
 publish_pkg <<'PUBLISH_SPEC'
 {
+  "cpu": "riscv64",
+  "dir": "out/binding-musl",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "kind": "source-tree",
+  "libc": "musl",
+  "main": "rolldown-binding.linux-riscv64-musl.node",
+  "manifest": "template",
+  "manifest_json": {
+    "bugs": {
+      "url": "https://github.com/rolldown/rolldown/issues"
+    },
+    "cpu": [
+      "riscv64"
+    ],
+    "description": "Fast JavaScript/TypeScript bundler in Rust with Rollup-compatible API.",
+    "engines": {
+      "node": "^20.19.0 || >=22.12.0"
+    },
+    "files": [
+      "rolldown-binding.linux-riscv64-musl.node"
+    ],
+    "homepage": "https://rolldown.rs/",
+    "keywords": [
+      "bundler",
+      "esbuild",
+      "parcel",
+      "rolldown",
+      "rollup",
+      "webpack"
+    ],
+    "libc": [
+      "musl"
+    ],
+    "license": "MIT",
+    "main": "rolldown-binding.linux-riscv64-musl.node",
+    "name": "@rolldown/binding-linux-riscv64-musl",
+    "os": [
+      "linux"
+    ],
+    "publishConfig": {
+      "access": "public",
+      "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/"
+    },
+    "repository": {
+      "directory": "packages/rolldown",
+      "type": "git",
+      "url": "git+https://github.com/rolldown/rolldown.git"
+    },
+    "version": "1.3.3"
+  },
+  "name": "@rolldown/binding-linux-riscv64-musl",
+  "os": "linux",
+  "readme_text": "# `@rolldown/binding-linux-riscv64-musl`\n\nThis is the **riscv64gc-unknown-linux-gnu** binary for `@rolldown/binding`\n",
+  "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "version": "1.3.3"
+}
+PUBLISH_SPEC
+
+publish_pkg <<'PUBLISH_SPEC'
+{
   "dir": "out/rolldown",
   "kind": "source-tree",
   "manifest": "upstream",
   "name": "rolldown",
   "optional": {
-    "@rolldown/binding-linux-riscv64-gnu": "1.3.3"
+    "@rolldown/binding-linux-riscv64-gnu": "1.3.3",
+    "@rolldown/binding-linux-riscv64-musl": "1.3.3"
   },
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
   "version": "1.3.3"

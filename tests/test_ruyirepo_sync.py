@@ -99,7 +99,10 @@ def clone_recipe(dest_root: Path, pkg: str, ver: str, source: str = "bufferutil/
             elif isinstance(entry.get("base"), dict):
                 entry["base"]["url"] = f"https://registry.npmjs.org/{pkg}/-/{pkg}-{ver}.tgz"
         if pkg.startswith("@"):
-            stat["artifacts"]["path"] = "prebuilds/linux-riscv64/*.node"
+            # A scoped fixture is a wrapper, not this project's two-ABI prebuild recipe:
+            # one glob, and no ABI declaration to contradict it.
+            stat["artifacts"] = {"path": "prebuilds/linux-riscv64/*.node"}
+            stat.pop("variants", None)
 
     edit_stat(dest, rename)
     return dest
@@ -340,7 +343,10 @@ class CollectTests(unittest.TestCase):
                 entry.pop("base", None)
                 entry["kind"] = "source-tree"
                 entry.pop("overlay", None)
-                stat["artifacts"]["path"] = "dist/*.js"
+                # The clone is a real recipe, so it may declare per-ABI globs; a
+                # pure-JavaScript recipe declares no ABI at all and has one glob.
+                stat["artifacts"] = {"path": "dist/*.js"}
+                stat.pop("variants", None)
                 stat.pop("upstream_increments")
 
             edit_stat(recipe, mutate)
@@ -799,7 +805,10 @@ class GoldenTests(unittest.TestCase):
         names = [row["name"] for row in doc["supportedSoftware"]["riscv64"]]
         self.assertEqual(names, ["bufferutil", "rolldown", "utf-8-validate"])
         for row in doc["supportedSoftware"]["riscv64"]:
-            self.assertEqual(row["arch"], ["riscv64_glibc"])
+            # An array even for one ABI: a row is "the ABIs this version covers", and a
+            # consumer reading it must not have to branch on string vs list (A17).
+            self.assertIsInstance(row["arch"], list)
+            self.assertEqual(row["arch"][0], "riscv64_glibc")
             self.assertTrue(row["base"].startswith("https://registry.npmjs.org/"))
             self.assertTrue(row["patch"].startswith("https://raw.githubusercontent.com/"))
 

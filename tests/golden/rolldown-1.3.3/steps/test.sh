@@ -33,7 +33,9 @@ libc_triple() {
 ABI="$(libc_triple)"
 
 WRAPPER="out/rolldown"
-BINDING_DIR="out/binding"
+# One directory per ABI (see commands/build): the published platform package packs its
+# directory wholesale, so the two bindings must never share one.
+BINDING_DIR="out/binding-${RISCV_LIBC:-glibc}"
 BINDING_NAME="rolldown-binding.linux-riscv64-$ABI.node"
 BINDING_PKG="@rolldown/binding-linux-riscv64-$ABI"
 ARTIFACT="$BINDING_DIR/$BINDING_NAME"

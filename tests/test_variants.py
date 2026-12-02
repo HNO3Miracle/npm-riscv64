@@ -270,11 +270,21 @@ class ExpansionTests(unittest.TestCase):
         variants = rl.variants_of(stat)
         self.assertEqual(variants, ["glibc", "musl"])
 
-    def test_the_real_recipes_are_single_variant_for_now(self):
-        # Before stage 5 no recipe declares musl, so the matrix is what it always was.
-        targets = rl.variant_targets(Path(__file__).resolve().parent.parent / "packages")
+    def test_the_real_recipes_expand_to_their_declared_abis(self):
+        # The real recipes are the load-bearing check: whatever they declare is what the
+        # matrix will run, so a recipe that gained musl without a musl glob (or the
+        # reverse) shows up here rather than in CI.
+        packages = Path(__file__).resolve().parent.parent / "packages"
+        targets = rl.variant_targets(packages)
         self.assertTrue(targets)
-        self.assertEqual({target.variant for target in targets}, {"glibc"})
+        declared: dict[str, set[str]] = {}
+        for target in targets:
+            declared.setdefault(f"{target.pkg}@{target.ver}", set()).add(target.variant)
+        self.assertTrue(all(variants for variants in declared.values()), declared)
+        # Every recipe must at least keep the ABI it was built for before variants
+        # existed - losing glibc would silently unpublish working support.
+        for ident, variants in declared.items():
+            self.assertIn("glibc", variants, f"{ident} no longer builds for glibc")
 
 
 if __name__ == "__main__":

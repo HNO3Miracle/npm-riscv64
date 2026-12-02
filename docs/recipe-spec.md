@@ -702,6 +702,10 @@ RISCV_TEST_IMAGE=npm-riscv64/toolchain:riscv64 \
 python3 tests/run_action_locally.py --pkg rolldown --ver 1.3.3
 ```
 
+For the musl ABI: `--image npm-riscv64/toolchain:cross-musl` (or `:musl` for a native
+recipe) with `--test-image npm-riscv64/toolchain:musl`, plus `--variant musl` so the
+action is rendered for that ABI - it refuses a pair whose libc does not match.
+
 It takes a local image when one exists and otherwise pulls it. In CI the image is published once
 by the `toolchain-image` workflow and pulled per run - building it per run costs
 minutes of emulated package installs and can silently succeed without producing a

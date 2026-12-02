@@ -9,10 +9,23 @@
 # a package that every architecture installs.
 set -euo pipefail
 
-TARGET="${RISCV_TARGET:-riscv64gc-unknown-linux-gnu}"
+# Which C library this job builds for. napi-rs spells it "gnu" (glibc) or "musl" in both
+# the package name and the binary name, and upstream's loader looks the package up by
+# that spelling - it is not ours to choose (D43/V6).
+libc="${RISCV_LIBC:-glibc}"
+case "$libc" in
+  glibc) abi="gnu" ;;
+  musl) abi="musl" ;;
+  *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;
+esac
+
+TARGET="${RISCV_TARGET:-riscv64gc-unknown-linux-$abi}"
 # napi-rs names the binary after the crate and the platform package after the target.
-BINDING_NAME="rolldown-binding.linux-riscv64-gnu.node"
-BINDING_DIR="out/binding"
+BINDING_NAME="rolldown-binding.linux-riscv64-$abi.node"
+# One directory per ABI: the publish job merges every variant's tree into one workspace,
+# and a publish packs its directory wholesale, so a shared directory would ship both
+# binaries inside both platform packages.
+BINDING_DIR="out/binding-$libc"
 WRAPPER="out/rolldown"
 
 test -d "$WRAPPER/dist" || {
@@ -34,6 +47,23 @@ if ! file -b "$BINDING_DIR/$BINDING_NAME" | grep -q "RISC-V"; then
   file "$BINDING_DIR/$BINDING_NAME" >&2
   exit 1
 fi
+
+# The C library the cross toolchain actually linked matters more here than anywhere
+# else: a glibc-linked rolldown binding named "-musl" would load on a musl consumer
+# only by accident, or not at all.
+links="$(riscv64-linux-"$abi"-objdump -p "$BINDING_DIR/$BINDING_NAME" 2>/dev/null \
+  | sed -n 's/^ *NEEDED *//p' | head -5 || true)"
+if [ -z "$links" ]; then
+  echo "ERROR: cannot read the dynamic section of $BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+printf '%s\n' "$links"
+case "$abi" in
+  gnu) printf '%s' "$links" | grep -q "libc.so.6" \
+         || { echo "ERROR: $BINDING_NAME does not link against glibc" >&2; exit 1; } ;;
+  musl) printf '%s' "$links" | grep -q "libc.so" \
+         || { echo "ERROR: $BINDING_NAME does not link against musl" >&2; exit 1; } ;;
+esac
 
 # The directory becomes a package with exactly one binary in it; a stray file there
 # would be published alongside it.
