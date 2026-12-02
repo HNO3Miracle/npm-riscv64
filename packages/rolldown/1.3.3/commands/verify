@@ -46,8 +46,15 @@ assert.deepStrictEqual(
 emit('check', 'wrapper-is-javascript', 'ok', 'no .node file inside the wrapper');
 
 // 2. The binding arrives because the wrapper lists it as an optional dependency - that
-//    is how a consumer on this platform gets a binary at all.
-const bindingName = '@rolldown/binding-linux-riscv64-gnu';
+//    is how a consumer on this platform gets a binary at all. napi-rs spells the ABI
+//    `gnu`/`musl`, and which one this runner gets is decided by npm matching the host's
+//    libc: the recipe says which ABI the run verifies (PHYSICAL_VARIANTS), so the
+//    expected package name follows from it instead of being written down twice.
+const abi = ({ glibc: 'gnu', musl: 'musl' })[
+  (process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0]
+];
+assert.ok(abi, `unknown ABI in PHYSICAL_VARIANTS: ${process.env.PHYSICAL_VARIANTS}`);
+const bindingName = `@rolldown/binding-linux-riscv64-${abi}`;
 const bindingDir = path.join(consumer, 'node_modules', ...bindingName.split('/'));
 assert.ok(
   fs.existsSync(bindingDir),

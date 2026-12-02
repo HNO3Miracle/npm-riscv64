@@ -26,18 +26,21 @@ const path = require('node:path');
 const pkgDir = process.argv[2];
 const emit = (kind, ...fields) => process.stdout.write([kind, ...fields].join('\t') + '\n');
 
-// node-gyp-build resolves prebuilds/<platform>-<arch>/<name>.node; upstream also ships
-// a musl variant for linux-x64, and this recipe ships glibc only, so the resolved name
-// must be the plain one.
+// node-gyp-build resolves prebuilds/<platform>-<arch>/<name>.<libc>.node, and the tag
+// is the ABI: an untagged file would be picked for *either* libc, which is the whole
+// reason this recipe tags them. Which ABI this run may execute comes from the recipe
+// (PHYSICAL_VARIANTS), so the expectation cannot go stale when a variant is added.
 // node-gyp-build is the package's own dependency, and npm may hoist it next to
 // the installed package: resolver paths are anchored on the package directory, not
 // on this script, which lives in the wrapper's temporary directory.
 const gypBuild = require(require.resolve('node-gyp-build', { paths: [pkgDir] }));
 const resolved = gypBuild.path(pkgDir);
 emit('fact', 'binding', resolved);
+const abi = (process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0];
+const expected = 'utf-8-validate.' + abi + '.node';
 assert.ok(
-  resolved.endsWith('prebuilds/linux-riscv64/utf-8-validate.node'),
-  `node-gyp-build picked ${resolved}, expected prebuilds/linux-riscv64/utf-8-validate.node`
+  resolved.endsWith(expected),
+  `node-gyp-build picked ${resolved}, expected .../${expected}`
 );
 emit('check', 'resolved', 'ok', resolved);
 

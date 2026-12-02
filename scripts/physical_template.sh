@@ -122,7 +122,7 @@ physical_check() { # name result detail
 # degraded check is still a check - it passes, and says so in the report so the
 # environment can be fixed rather than the result being silently weaker.
 physical_elf() { # path
-  local path="$1" out
+  local path="$1" out=""
   if [ ! -f "$path" ]; then
     physical_check elf fail "no such file: $path"
     return 1
@@ -193,7 +193,7 @@ finish() { # exit code (default 0)
     14) verdict="execute" ;;
     *) verdict="failed:$code" ;;
   esac
-  local ended_at elapsed
+  local ended_at="" elapsed=""
   ended_at="$(date +%s)"
   elapsed=$((ended_at - STARTED_AT))
   if PHYSICAL_REPORT_FILE="$REPORT" PHYSICAL_VERDICT="$verdict" \
@@ -288,7 +288,7 @@ environment_gate() {
     log "not verified here: ${PHYSICAL_UNVERIFIED_VARIANTS} (this runner is $host_libc)"
   fi
 
-  local node_version
+  local node_version=""
   node_version="$({ node -v 2>/dev/null || true; })"
   [ -n "$node_version" ] || fail_env \
     "node is not installed on this runner. Install node >= 20 once, e.g.:" \
@@ -302,7 +302,7 @@ environment_gate() {
     fail_env "node $node_version is too old: the hardware run requires >= 20, because a green" \
       "light on an older runtime is not the green light a user gets. Upgrade node once on this host"
   fi
-  local npm_version
+  local npm_version=""
   npm_version="$(npm -v 2>/dev/null || true)"
 
   physical_fact node "$node_version"
@@ -313,9 +313,6 @@ environment_gate() {
   # SIGPIPE (141) - which would be reported as a broken artifact rather than a broken
   # idiom. Different architectures name the fields differently, so both spellings are
   # tried; riscv64 has `isa`, x86 has `model name`.
-  # `local x` declares the variable *unset*, and `set -u` then aborts on the first read
-  # (`[ -z "$model" ]` below) - which is how this wrapper failed the first time it ran
-  # on a machine with no /proc/device-tree/model. Initialise to empty, not just declare.
   local model="" isa=""
   if [ -r /proc/cpuinfo ]; then
     isa="$(cpuinfo_field 'isa')"
@@ -368,7 +365,7 @@ main() {
     if [ ! -f "$PHYSICAL_PLAN" ]; then
       fail_env "PHYSICAL_PLAN is set but missing: $PHYSICAL_PLAN"
     fi
-    local planned
+    local planned=""
     planned="$(node -e '
       const fs = require("node:fs");
       const plan = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -403,7 +400,7 @@ main() {
     # the workflow's business (PHYSICAL_TARBALL_DIR), so the two are joined here.
     if [ "$PHYSICAL_FALLBACK" = "true" ] && [ -z "$PHYSICAL_TARBALL" ] &&
        [ -n "${PHYSICAL_TARBALL_DIR:-}" ]; then
-      local planned_tarball
+      local planned_tarball=""
       planned_tarball="$(node -e '
         const fs = require("node:fs");
         const plan = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));

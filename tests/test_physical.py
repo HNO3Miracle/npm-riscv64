@@ -228,22 +228,26 @@ class PhysicalTemplateTests(unittest.TestCase):
         self.assertIn("variants: {", wrapper)
         self.assertIn("unverified:", wrapper)
 
-    def test_no_local_declaration_is_read_before_it_is_set(self):
+    def test_every_local_declaration_in_the_wrapper_is_initialised(self):
         # `local x` declares a variable *unset*, and the wrapper runs under `set -u`, so a
-        # bare declaration read before assignment aborts the step ("model: unbound
-        # variable") - which is exactly how the first real hardware rehearsal failed.
+        # bare declaration read before its assignment aborts the step
+        # ("model: unbound variable") - which is how the first real hardware rehearsal
+        # failed. The rule is simple enough to state: declare with a value.
         wrapper = (ROOT / "scripts" / "physical_template.sh").read_text(encoding="utf-8")
-        bare = re.findall(r"^\s*local\s+([a-z_]+(?:\s+[a-z_]+)*)$", wrapper, re.MULTILINE)
-        self.assertTrue(bare, "the wrapper no longer declares locals; is this test still meaningful?")
-        for group in bare:
-            first = group.split()[0]
-            # A declaration is fine when the same line assigns (`local x="…"`), which the
-            # regex above does not match - these are the bare ones.
-            assignment = re.search(r"local\s+%s=" % re.escape(first), wrapper)
-            self.assertIsNone(
-                assignment,
-                "local %s is declared twice; the bare declaration would shadow it" % first,
-            )
+        bare = []
+        for number, line in enumerate(wrapper.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped.startswith("local "):
+                continue
+            # Values can contain spaces (`${X:-$(uname -m)}`, "..."), so collapse them
+            # before splitting - otherwise this test reports the space in a value.
+            body = re.sub(r"\$(?:\([^)]*\)|\{[^}]*\})", "V", stripped)
+            body = re.sub(r'"[^"]*"', "V", body)
+            body = re.sub(r"'[^']*'", "V", body)
+            for part in body[len("local "):].split():
+                if "=" not in part:
+                    bare.append("%s (line %d)" % (part, number))
+        self.assertEqual(bare, [], "these locals are declared without a value: %s" % bare)
 
     def test_a_single_abi_recipe_promises_no_unverified_variant(self):
         outputs = render_physical(self.tmp)

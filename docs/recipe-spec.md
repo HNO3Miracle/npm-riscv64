@@ -139,7 +139,8 @@ npm_publish:
 physical:
   registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
   # which ABIs the hardware run verifies; default = every declared variant. A subset
-  # is allowed (one runner may only exist for glibc) and is reported as untested.
+  # is allowed (one runner provides one C library) and the rest is reported as *not
+  # verified* - never folded into a pass (§12.3b).
   variants: [glibc]
   # none (default, an open group) | token | basic - independent of npm_publish auth:
   # publishing uses a credential, reading a group repository need not.
@@ -953,8 +954,10 @@ step and adds its table to the run summary. It exits zero whatever it finds.
 
 `physical-report-<slug>.json` is written on **every** exit path, including
 `environment`, and holds the verdict, the digests (expected and installed), the
-binding the recipe found, what `file` said, the collected facts and checks, and the
-host (architecture, cpu model, ISA string, glibc, node, npm). The workflow renders it
+binding the recipe found, what `file` said, the collected facts and checks, the
+host (architecture, its C library, cpu model, ISA string, glibc version, node, npm),
+and `variants.verified` / `variants.unverified` - which ABIs this run could execute and
+which it could not (§12.3b). The workflow renders it
 as a table in the job summary, uploads it as an artifact, and exits non-zero on
 anything but `ok`/`skipped`. Nothing is written back into the repository: the report
 is evidence, not state.
