@@ -128,17 +128,19 @@ def main_entry(stat: dict) -> dict:
 
 
 class ArchDetectionTests(unittest.TestCase):
+    """``arch`` is a list now: one version can ship more than one ABI (D43/A17)."""
+
     def test_a_platform_target_decides_the_abi(self):
         stat = {
             "npm_publish": [
                 {"role": "binding", "name": "@x/binding-linux-riscv64-gnu", "cpu": "riscv64", "os": "linux", "libc": "glibc"},
             ]
         }
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_glibc")
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc"])
 
     def test_a_platform_target_without_libc_defaults_to_glibc(self):
         stat = {"npm_publish": [{"role": "binding", "name": "@x/b", "cpu": "riscv64", "os": "linux"}]}
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_glibc")
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc"])
 
     def test_musl_is_read_from_the_libc_field(self):
         stat = {
@@ -146,7 +148,17 @@ class ArchDetectionTests(unittest.TestCase):
                 {"role": "binding", "name": "@x/b-musl", "cpu": "riscv64", "os": "linux", "libc": "musl"},
             ]
         }
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_musl")
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_musl"])
+
+    def test_two_platform_targets_are_two_abis(self):
+        # rolldown after musl support: one wrapper, two platform packages.
+        stat = {
+            "npm_publish": [
+                {"role": "binding", "name": "@x/b-gnu", "cpu": "riscv64", "os": "linux", "libc": "glibc"},
+                {"role": "binding", "name": "@x/b-musl", "cpu": "riscv64", "os": "linux", "libc": "musl"},
+            ]
+        }
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc", "riscv64_musl"])
 
     def test_an_optional_dependency_on_a_platform_package_counts(self):
         # A wrapper whose own publish target mentions no cpu: the riscv64 support is
@@ -160,24 +172,64 @@ class ArchDetectionTests(unittest.TestCase):
                 }
             ]
         }
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_musl")
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_musl"])
+
+    def test_both_optional_dependencies_are_both_abis(self):
+        stat = {
+            "npm_publish": [
+                {
+                    "role": "main",
+                    "name": "wrapper",
+                    "optional_dependencies": [
+                        "@wrapper/binding-linux-riscv64-gnu",
+                        "@wrapper/binding-linux-riscv64-musl",
+                    ],
+                }
+            ]
+        }
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc", "riscv64_musl"])
 
     def test_an_overlay_path_counts(self):
         stat = {"npm_publish": [{"role": "main", "name": "p", "overlay": ["prebuilds/linux-riscv64"]}]}
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_glibc")
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc"])
 
-    def test_a_musl_overlay_path_counts(self):
-        stat = {"npm_publish": [{"role": "main", "name": "p", "overlay": ["prebuilds/linux-riscv64-musl"]}]}
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_musl")
+    def test_a_file_name_tag_carries_the_abi(self):
+        # node-gyp-build reads libc from "pkg.glibc.node" / "pkg.musl.node", never from a
+        # directory suffix (measured 2026-11-25 in the change-log): a directory name with
+        # "-musl" in it is not how that loader looks.
+        stat = {"artifacts": {"path": "prebuilds/linux-riscv64/*.musl.node"}}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_musl"])
+
+    def test_two_file_name_tags_are_two_abis(self):
+        stat = {"artifacts": {"path": "prebuilds/linux-riscv64/*.node"},
+                "npm_publish": [{"role": "main", "name": "p", "overlay": ["prebuilds/linux-riscv64/p.musl.node"]}]}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_musl"])
+
+    def test_the_variants_field_is_the_primary_source(self):
+        stat = {"variants": ["glibc", "musl"]}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc", "riscv64_musl"])
+
+    def test_a_single_variant_is_still_a_list(self):
+        # One shape for the column, so adding musl later does not rewrite the format.
+        stat = {"variants": ["glibc"]}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc"])
+
+    def test_the_order_is_fixed_regardless_of_the_declaration(self):
+        stat = {"variants": ["musl", "glibc"]}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc", "riscv64_musl"])
+
+    def test_an_unknown_variant_is_reported_not_dropped(self):
+        # Dropping it would publish a row claiming less support than the recipe asks for.
+        self.assertEqual(sync.riscv64_arches({"variants": ["uclibc"]}), ["riscv64_uclibc"])
 
     def test_artifacts_path_counts_when_nothing_else_says_riscv64(self):
         stat = {"artifacts": {"path": "prebuilds/linux-riscv64/*.node"}, "npm_publish": [{"role": "main", "name": "p"}]}
-        self.assertEqual(sync.riscv64_arch(stat), "riscv64_glibc")
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc"])
 
     def test_pure_javascript_only_package_is_noarch(self):
         # No cpu, no overlay, no riscv64 anywhere: the package needs no build of its own.
         stat = {"artifacts": {"path": "dist/*.js"}, "npm_publish": [{"role": "main", "name": "p", "dir": "dist"}]}
-        self.assertIsNone(sync.riscv64_arch(stat))
+        self.assertIsNone(sync.riscv64_arches(stat))
 
 
 # --------------------------------------------------------------------------
@@ -415,8 +467,8 @@ class RenderTests(unittest.TestCase):
     def sample(self) -> sync.Sync:
         return sync.Sync(
             riscv64=[
-                {"name": "a", "version": "1.0.0", "arch": "riscv64_glibc", "base": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "patch": "-"},
-                {"name": "longer-name", "version": "2.0.0", "arch": "riscv64_musl", "base": "https://registry.npmjs.org/longer-name/-/longer-name-2.0.0.tgz", "patch": "https://raw.githubusercontent.com/o/r/main/packages/longer-name/2.0.0/upstream/x.patch"},
+                {"name": "a", "version": "1.0.0", "arch": ["riscv64_glibc"], "base": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "patch": "-"},
+                {"name": "longer-name", "version": "2.0.0", "arch": ["riscv64_musl"], "base": "https://registry.npmjs.org/longer-name/-/longer-name-2.0.0.tgz", "patch": "https://raw.githubusercontent.com/o/r/main/packages/longer-name/2.0.0/upstream/x.patch"},
             ],
             noarch=[{"name": "js", "version": "3.0.0"}],
         )
@@ -454,6 +506,50 @@ class RenderTests(unittest.TestCase):
             self.assertEqual(set(cell[1:]), {"-"})
             self.assertEqual(cell.count("-"), width - 1)
         self.assertEqual(len(lines), 2 + 2 + 2)  # header + separator + 2 rows + blank + footer
+
+    def test_base_and_patch_are_links(self):
+        # A17: the reader wants something to click; a raw URL makes every row unscannable.
+        text = sync.render_markdown(self.sample(), FIXED_STAMP, "RuyiRepo/npm-riscv64", "main", "abc123")
+        lines = text.splitlines()
+        base_row = [line for line in lines if line.startswith("| a ")][0]
+        patch_row = [line for line in lines if line.startswith("| longer-name ")][0]
+        self.assertIn("[a-1.0.0.tgz](https://registry.npmjs.org/a/-/a-1.0.0.tgz)", base_row)
+        # The label is the file name, so the cell says which artifact it points at.
+        self.assertIn(
+            "[x.patch](https://raw.githubusercontent.com/o/r/main/packages/longer-name/2.0.0/upstream/x.patch)",
+            patch_row,
+        )
+
+    def test_a_row_without_an_increment_keeps_the_dash(self):
+        text = sync.render_markdown(self.sample(), FIXED_STAMP, "RuyiRepo/npm-riscv64", "main", "abc123")
+        row = [line for line in text.splitlines() if line.startswith("| a ")][0]
+        self.assertIn("| - ", row)
+        self.assertNotIn("[](", row)
+
+    def test_several_increments_share_one_cell(self):
+        # One row per version (A3), so a second patch joins the cell rather than adding
+        # a row (Q14).
+        sample = self.sample()
+        sample.riscv64[0]["patch"] = (
+            "https://raw.githubusercontent.com/o/r/main/packages/a/1.0.0/upstream/x.patch, "
+            "https://raw.githubusercontent.com/o/r/main/packages/a/1.0.0/upstream/y.patch"
+        )
+        text = sync.render_markdown(sample, FIXED_STAMP, "RuyiRepo/npm-riscv64", "main", "abc123")
+        row = [line for line in text.splitlines() if line.startswith("| a ")][0]
+        self.assertIn("[x.patch](https://raw.githubusercontent.com/o/r/main/packages/a/1.0.0/upstream/x.patch), [y.patch]", row)
+
+    def test_a_url_with_parentheses_cannot_break_the_cell(self):
+        # A ")" in a URL would end the link target early and turn the rest of the row into
+        # a separate column, so the URL part is percent-encoded.
+        rendered = sync.link_cell("https://example.com/a(b)/c.tgz")
+        self.assertEqual(rendered, "[c.tgz](https://example.com/a%28b%29/c.tgz)")
+
+    def test_arch_is_a_pandas_style_list_in_one_cell(self):
+        sample = self.sample()
+        sample.riscv64[0]["arch"] = ["riscv64_glibc", "riscv64_musl"]
+        text = sync.render_markdown(sample, FIXED_STAMP, "RuyiRepo/npm-riscv64", "main", "abc123")
+        row = [line for line in text.splitlines() if line.startswith("| a ")][0]
+        self.assertIn("['riscv64_glibc', 'riscv64_musl']", row)
 
     def test_the_markdown_ends_with_a_newline(self):
         text = sync.render_markdown(self.sample(), FIXED_STAMP, "RuyiRepo/npm-riscv64", "main", "abc123")
@@ -517,7 +613,7 @@ class DocumentTests(unittest.TestCase):
         return sync.document(
             sync.Sync(
                 riscv64=[
-                    {"name": "demo", "version": "1.0.0", "arch": "riscv64_glibc",
+                    {"name": "demo", "version": "1.0.0", "arch": ["riscv64_glibc"],
                      "base": "https://registry.npmjs.org/demo/-/demo-1.0.0.tgz", "patch": "-"}
                 ],
                 noarch=[{"name": "js", "version": "1.0.0"}],
@@ -540,8 +636,29 @@ class DocumentTests(unittest.TestCase):
 
     def test_an_unknown_abi_is_rejected(self):
         doc = self.good()
-        doc["supportedSoftware"]["riscv64"][0]["arch"] = "riscv64_uclibc"
-        self.assertTrue(any("is not one of" in p for p in sync.problems_with_document(doc)))
+        doc["supportedSoftware"]["riscv64"][0]["arch"] = ["riscv64_uclibc"]
+        problems = sync.problems_with_document(doc)
+        self.assertTrue(any("unknown values" in p for p in problems), problems)
+
+    def test_a_bare_string_arch_is_rejected(self):
+        # The old format. Keeping it accepted would let the two shapes drift apart.
+        doc = self.good()
+        doc["supportedSoftware"]["riscv64"][0]["arch"] = "riscv64_glibc"
+        problems = sync.problems_with_document(doc)
+        self.assertTrue(any("must be a list" in p for p in problems), problems)
+
+    def test_a_reversed_order_is_rejected(self):
+        # Fixed order keeps the daily file stable: a flip would open a PR for nothing.
+        doc = self.good()
+        doc["supportedSoftware"]["riscv64"][0]["arch"] = ["riscv64_musl", "riscv64_glibc"]
+        problems = sync.problems_with_document(doc)
+        self.assertTrue(any("fixed order" in p for p in problems), problems)
+
+    def test_a_repeated_abi_is_rejected(self):
+        doc = self.good()
+        doc["supportedSoftware"]["riscv64"][0]["arch"] = ["riscv64_glibc", "riscv64_glibc"]
+        problems = sync.problems_with_document(doc)
+        self.assertTrue(any("repeats" in p for p in problems), problems)
 
     def test_a_base_outside_the_allowed_hosts_is_rejected(self):
         doc = self.good()
@@ -582,7 +699,7 @@ class CompareTests(unittest.TestCase):
         return sync.document(
             sync.Sync(
                 riscv64=[
-                    {"name": "demo", "version": "1.0.0", "arch": "riscv64_glibc",
+                    {"name": "demo", "version": "1.0.0", "arch": ["riscv64_glibc"],
                      "base": "https://registry.npmjs.org/demo/-/demo-1.0.0.tgz", "patch": "-"}
                 ]
             ),
@@ -613,7 +730,7 @@ class CompareTests(unittest.TestCase):
     def test_a_removed_row_is_a_package_change(self):
         old = self.new_doc()
         old["supportedSoftware"]["riscv64"].append(
-            {"name": "gone", "version": "2.0.0", "arch": "riscv64_glibc",
+            {"name": "gone", "version": "2.0.0", "arch": ["riscv64_glibc"],
              "base": "https://registry.npmjs.org/gone/-/gone-2.0.0.tgz", "patch": "-"}
         )
         change = sync.compare_json(json.dumps(self.new_doc()), json.dumps(old))
@@ -628,7 +745,7 @@ class CompareTests(unittest.TestCase):
     def test_markdown_comparison_ignores_the_footer_line(self):
         sample = sync.Sync(
             riscv64=[
-                {"name": "demo", "version": "1.0.0", "arch": "riscv64_glibc",
+                {"name": "demo", "version": "1.0.0", "arch": ["riscv64_glibc"],
                  "base": "https://registry.npmjs.org/demo/-/demo-1.0.0.tgz", "patch": "-"}
             ]
         )
@@ -682,7 +799,7 @@ class GoldenTests(unittest.TestCase):
         names = [row["name"] for row in doc["supportedSoftware"]["riscv64"]]
         self.assertEqual(names, ["bufferutil", "rolldown", "utf-8-validate"])
         for row in doc["supportedSoftware"]["riscv64"]:
-            self.assertEqual(row["arch"], "riscv64_glibc")
+            self.assertEqual(row["arch"], ["riscv64_glibc"])
             self.assertTrue(row["base"].startswith("https://registry.npmjs.org/"))
             self.assertTrue(row["patch"].startswith("https://raw.githubusercontent.com/"))
 

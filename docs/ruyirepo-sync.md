@@ -119,16 +119,23 @@ Dispatch inputs:
 ## What the generator decides
 
 * a package counts as riscv64 when a publish target says `cpu: riscv64`, when it
-  depends on a riscv64 platform package, or when what it stages/overlays is a
-  `linux-riscv64` path; otherwise it is `noarch`;
-* `arch` is `riscv64_glibc` or `riscv64_musl`, from the recipe's `libc` or from the
-  prebuild directory name;
+  depends on a riscv64 platform package, when `.stat` declares `variants:`, or when
+  what it stages/overlays is a `linux-riscv64` path; otherwise it is `noarch`;
+* `arch` is a **list** of ABI names, because one version can now ship more than one
+  binary (`["riscv64_glibc"]`, `["riscv64_glibc", "riscv64_musl"]`). It comes from
+  `.stat` `variants` first, then from a publish target's `libc`, then from a libc tag in
+  the file names the recipe stages (`pkg.glibc.node` / `pkg.musl.node`,
+  `...riscv64-gnu.node` / `...riscv64-musl.node`) - never from a directory suffix, since
+  node-gyp-build does not read one (measured 2026-12-02);
+* the order is fixed, glibc before musl, and a single ABI is still a list: the column
+  has one shape, so adding musl does not rewrite the file (A17);
 * `base` is the *upstream* baseline tarball (`npm_publish[].base.url`, or npm's own
   URL convention when the recipe does not declare one - rolldown's wrapper does not);
   for a package split into a wrapper plus per-platform bindings, the row is the
   wrapper's, because the bindings have no upstream tarball (theirs is 404 on npm);
 * `patch` links the recipe's `upstream/*.patch` files on the source repository's
-  `main`; a recipe with no upstream increment writes `-` in both files;
+  `main`; several increments share one cell joined with `, `; a recipe with no upstream
+  increment writes `-` in both files;
 * one row per version, because `base` and `patch` belong to a version;
 * every version is checked against the read registry
   (`https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group`): a version
@@ -184,3 +191,19 @@ python3 tests/regen_ruyirepo_golden.py && git diff -- tests/golden/ruyirepo
 
 The generator also validates its own output (`problems_with_document`) and the
 workflow refuses to publish anything the check rejects.
+
+### How the two files differ on purpose
+
+`npm.json` carries the raw URL; `npm.md` carries `[filename](url)`. The JSON is read by
+programs, so a link there would be noise they would have to parse; the markdown is read
+by people, and a raw URL in a table cell makes every row wide enough to scroll sideways
+and hides the one thing a reader wants to scan - the name and the version (A17, Q13).
+
+* the link label is the file name, so the cell still says which artifact it points at;
+* several patches in one cell are `[a](u1), [b](u2)` - a second row per patch would break
+  the one-row-per-version rule (Q14);
+* a `)` or a space inside a URL is percent-encoded before it goes into the link, because
+  a bare `)` ends the target and turns the rest of the row into extra columns (Q15);
+* the table is padded to the *rendered* cell, so the separator row stays the same width
+  as the rows it separates. Padding by the label alone looks narrower but leaves a
+  ragged file, and the file is read in more diffs than browsers.
