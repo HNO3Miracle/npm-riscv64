@@ -188,6 +188,87 @@ class RecipeTests(unittest.TestCase):
             **extra,
         )
 
+    # ----------------------------------------------------------------------
+    # ABI variants (D43): one recipe, one action per ABI, no cross-ABI guessing
+    # ----------------------------------------------------------------------
+
+    def two_variant_stat(self, ver: str = "1.2.3") -> str:
+        return textwrap.dedent(
+            f"""\
+            upstream:
+              repo: https://github.com/example/demo
+              ref: v{ver}
+            variants: [glibc, musl]
+            artifacts:
+              glibc: prebuilds/linux-riscv64/*.glibc.node
+              musl: prebuilds/linux-riscv64/*.musl.node
+            npm_publish:
+              - role: main
+                name: "@demo/demo"
+                version: {ver}
+                dir: .
+                generate_manifest: true
+            """
+        )
+
+    def test_the_test_image_follows_the_variant(self):
+        # A musl artifact has to be tested where its loader lives; the pair is fixed
+        # here, and asserted once more on the host before anything is built.
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        glibc, _ = self.render("demo", "1.2.3", variant="glibc")
+        musl, _ = self.render("demo", "1.2.3", variant="musl")
+        glibc_action = yaml.safe_load(glibc)
+        musl_action = yaml.safe_load(musl)
+        glibc_prepare = glibc_action["runs"]["steps"][0]["run"]
+        musl_prepare = musl_action["runs"]["steps"][0]["run"]
+        self.assertIn('test_image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}}"', glibc_prepare)
+        self.assertIn('test_image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:musl}}"', musl_prepare)
+
+    def test_every_container_run_is_told_which_abi_it_builds(self):
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        rendered, _ = self.render("demo", "1.2.3", variant="musl")
+        action = yaml.safe_load(rendered)
+        runs = [
+            step
+            for step in action["runs"]["steps"]
+            if step.get("name") in ("fetch upstream source", "apply patches", "build", "test")
+        ]
+        # A recipe without patches renders three container steps; the point is that
+        # every one of them carries the ABI, not the count.
+        self.assertEqual(len(runs), 3)
+        for step in runs:
+            self.assertIn("-e RISCV_VARIANT=musl -e RISCV_LIBC=musl", step["run"])
+
+    def test_the_host_asserts_the_runtime_libc(self):
+        # Not a warning: a mismatch is exactly the "green while wrong" case the plan
+        # forbids, so it fails the job.
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        rendered, _ = self.render("demo", "1.2.3", variant="musl")
+        action = yaml.safe_load(rendered)
+        prepare = action["runs"]["steps"][0]["run"]
+        self.assertIn("libc_of_image", prepare)
+        self.assertIn('if [ "$test_libc" != "musl" ]; then', prepare)
+        body = prepare.split('if [ "$test_libc"')[1].split("\nfi\n")[0]
+        self.assertTrue(any(line.strip() == "exit 1" for line in body.splitlines()), body)
+
+    def test_rendering_an_undeclared_variant_is_refused(self):
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        with self.assertRaises(render.RenderError) as caught:
+            self.render("demo", "1.2.3", variant="uclibc")
+        self.assertIn("only runs declared ABIs", str(caught.exception))
+
+    def test_the_default_variant_is_the_first_declared_one(self):
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        rendered, _ = self.render("demo", "1.2.3")
+        self.assertIn("-e RISCV_VARIANT=glibc -e RISCV_LIBC=glibc", rendered)
+
+    def test_a_musl_only_recipe_renders_musl_by_default(self):
+        stat = self.two_variant_stat().replace("variants: [glibc, musl]", "variants: [musl]")
+        stat = stat.replace("  glibc: prebuilds/linux-riscv64/*.glibc.node\n", "")
+        self.repo.add_recipe("demo", "1.2.3", stat=stat)
+        rendered, _ = self.render("demo", "1.2.3")
+        self.assertIn("-e RISCV_VARIANT=musl -e RISCV_LIBC=musl", rendered)
+
     def test_reuse_guard_skips_fetch_patch_and_build_only(self):
         # A cached tree means the workspace already holds the source and artifact,
         # so exactly the three producing steps are guarded; test must still run

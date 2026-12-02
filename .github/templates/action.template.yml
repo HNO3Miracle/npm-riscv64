@@ -67,6 +67,26 @@ runs:
         }
         pull_image "{{build.platform}}" "$image"
         pull_image "{{test.platform}}" "$test_image"
+
+        # Which runtime the test image actually provides (D43). This job builds for
+        # {{target.variant}}, and a test step running in the other libc does not fail
+        # with a clear message - it fails inside the recipe, or passes on a loader that
+        # happens to be there. The check is on the host, before anything is built.
+        libc_of_image() {
+          # One long line on purpose: a backslash-newline inside a single-quoted script
+          # is literal text, not a continuation, and would be a trap.
+          docker run --rm --platform "$2" "$1" sh -c 'if [ -e /lib/ld-musl-riscv64.so.1 ] || [ -e /etc/alpine-release ]; then echo musl; else echo glibc; fi'
+        }
+        test_libc=$(libc_of_image "$test_image" "{{test.platform}}")
+        if [ "$test_libc" != "{{target.variant}}" ]; then
+          echo "ERROR: the test image $test_image is $test_libc, but this job builds {{target.variant}}." >&2
+          echo "  A {{target.variant}} artifact has to be tested in a {{target.variant}} runtime:" >&2
+          echo "  a mismatch hides real failures behind a wrong loader." >&2
+          echo "  Set RISCV_TEST_IMAGE to {{test.image}}, or fix the image itself." >&2
+          exit 1
+        fi
+        echo "test image libc: $test_libc (matches the {{target.variant}} variant)"
+
         mkdir -p "$GITHUB_WORKSPACE/.container-home"
 
         # npm dependency wiring (D43). `npm install` inside a container reads this file,
@@ -127,6 +147,7 @@ runs:
           -e npm_config_userconfig={{mirror.npm.userconfig}} \
           -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
           -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
+          -e RISCV_VARIANT={{target.variant}} -e RISCV_LIBC={{target.libc}} \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR={{src.dir}} -e TMP_DIR=.fetch-tmp \
           ${docker_args[@]+"${docker_args[@]}"} \
@@ -150,6 +171,7 @@ runs:
           -e npm_config_userconfig={{mirror.npm.userconfig}} \
           -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
           -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
+          -e RISCV_VARIANT={{target.variant}} -e RISCV_LIBC={{target.libc}} \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR={{src.dir}} \
           ${docker_args[@]+"${docker_args[@]}"} \
@@ -173,6 +195,7 @@ runs:
           -e npm_config_userconfig={{mirror.npm.userconfig}} \
           -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
           -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
+          -e RISCV_VARIANT={{target.variant}} -e RISCV_LIBC={{target.libc}} \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/{{src.dir}}/{{upstream.subdir}}" \
           -e SRC_DIR={{src.dir}} \
 {{#if job.cross}}
@@ -208,6 +231,7 @@ runs:
           -e npm_config_userconfig={{mirror.npm.userconfig}} \
           -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
           -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
+          -e RISCV_VARIANT={{target.variant}} -e RISCV_LIBC={{target.libc}} \
           -e RUYI_NPM_PUBLISH={{npm.publish.registry}} \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/{{src.dir}}/{{upstream.subdir}}" \
           -e SRC_DIR={{src.dir}} -e RECIPE_DIR="/w/{{recipe.dir}}" \

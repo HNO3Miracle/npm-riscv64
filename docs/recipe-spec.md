@@ -196,6 +196,10 @@ Seven fixed names: `fetch`, `patch`, `build`, `test`, `publish`, `install`, `ver
   It runs either inside the riscv64 container (fetch/patch/build/test), on the
   runner (publish), or on the hardware runner (install/verify), with the working
   directory as described in §7.
+* A snippet that has to name the ABI reads `RISCV_VARIANT` / `RISCV_LIBC` from the
+  environment - both are set for every container run. It must **not** derive the libc
+  from a path: node-gyp-build and napi-rs disagree about where that spelling lives,
+  and a guess that is wrong is silent (§2 `artifacts`, D43/V9).
 
 ## 4. Merging `common` and `patches`
 
@@ -447,12 +451,29 @@ today; the publish step reads what it needs on the runner.
 The toolchain adds its own variables, so a recipe never has to spell out where
 the steps run:
 
-| Variable | native | cross |
-| --- | --- | --- |
-| `job.toolchain`, `job.cross` | `native`, false | `cross`, true |
-| `build.platform`, `build.image`, `build.dockerfile` | `linux/riscv64`, `npm-riscv64/toolchain:riscv64`, `docker/riscv64-toolchain.Dockerfile` | `linux/amd64`, `npm-riscv64/toolchain:cross`, `docker/riscv64-cross.Dockerfile` |
-| `test.platform`, `test.image` | `linux/riscv64`, the riscv64 image | `linux/riscv64`, the riscv64 image |
-| `riscv.triple` | `riscv64gc-unknown-linux-gnu` (passed to the build step only for cross) | same |
+The image pair is chosen by **(toolchain, ABI)**, not by toolchain alone: a glibc
+toolchain cannot produce a musl binary, and the images are different images.
+
+| Variable | native glibc | native musl | cross glibc | cross musl |
+| --- | --- | --- | --- | --- |
+| `job.toolchain`, `job.cross` | `native`, false | `native`, false | `cross`, true | `cross`, true |
+| `target.variant`, `target.libc` | `glibc` | `musl` | `glibc` | `musl` |
+| `build.platform` | `linux/riscv64` | `linux/riscv64` | `linux/amd64` | `linux/amd64` |
+| `build.image` | `toolchain:riscv64` | `toolchain:musl` | `toolchain:cross` | `toolchain:cross-musl` |
+| `build.dockerfile` | `docker/riscv64-toolchain.Dockerfile` | `docker/riscv64-musl.Dockerfile` | `docker/riscv64-cross.Dockerfile` | `docker/riscv64-cross.Dockerfile` |
+| `test.platform`, `test.image` | `linux/riscv64`, `toolchain:riscv64` | `linux/riscv64`, `toolchain:musl` | `linux/riscv64`, `toolchain:riscv64` | `linux/riscv64`, `toolchain:musl` |
+| `riscv.triple` | `riscv64gc-unknown-linux-gnu` | `riscv64gc-unknown-linux-gnu` | `…-gnu` (build step) | `…-musl` |
+
+(`npm-riscv64/` is the image prefix; `RISCV_IMAGE` / `RISCV_TEST_IMAGE` override the
+build and test image at run time, and `RISCV_MUSL_IMAGE` / `RISCV_MUSL_CROSS_IMAGE`
+name the musl pair in `build.yml`.)
+
+The **test image is the runtime of the ABI being built**, and the action asserts it
+on the host before anything is built: it runs
+`test -e /lib/ld-musl-riscv64.so.1 || test -e /etc/alpine-release` in the test image
+and fails the job when the answer is not the variant. A musl binary tested in a glibc
+container does not fail with a clear message - it fails inside the recipe, or passes
+by accident. There is no "best effort" here (D43/V5).
 
 Two images can therefore be involved in one job: `RISCV_IMAGE` is the build image
 and `RISCV_TEST_IMAGE` the test image (unset ⇒ the same image). The cross image is

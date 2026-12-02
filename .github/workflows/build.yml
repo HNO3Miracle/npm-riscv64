@@ -117,16 +117,24 @@ jobs:
       # The recipe chooses its toolchain (native or cross). A cross recipe builds in
       # the amd64 image and tests in the riscv64 one, so both have to be resolved
       # and pulled here; the action reads them as RISCV_IMAGE / RISCV_TEST_IMAGE.
+      # The image pair is chosen by (toolchain, ABI), not by toolchain alone: a glibc
+      # toolchain cannot produce a musl binary, and the musl images are different images
+      # (D43/V4). The test image is always the runtime of the ABI being built; the
+      # action asserts that once more before it builds anything.
       - name: Resolve toolchain image
         env:
           IMAGE_OVERRIDE: ${{ vars.RISCV_IMAGE }}
           CROSS_OVERRIDE: ${{ vars.RISCV_CROSS_IMAGE }}
+          MUSL_OVERRIDE: ${{ vars.RISCV_MUSL_IMAGE }}
+          MUSL_CROSS_OVERRIDE: ${{ vars.RISCV_MUSL_CROSS_IMAGE }}
           TOOLCHAIN: ${{ matrix.target.toolchain }}
+          VARIANT: ${{ matrix.target.variant }}
         run: |
           set -euo pipefail
           # GHCR rejects uppercase repository names, so lowercase the owner.
           owner_image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/npm-riscv64-toolchain"
           native_image="${IMAGE_OVERRIDE:-$owner_image:riscv64}"
+          musl_image="${MUSL_OVERRIDE:-$owner_image:musl}"
           if [ -n "${CROSS_OVERRIDE:-}" ]; then
             cross_image="$CROSS_OVERRIDE"
           elif [ -n "${IMAGE_OVERRIDE:-}" ]; then
@@ -135,17 +143,37 @@ jobs:
           else
             cross_image="$owner_image:cross"
           fi
-          if [ "${TOOLCHAIN:-native}" = "cross" ]; then
-            echo "RISCV_IMAGE=$cross_image" >> "$GITHUB_ENV"
-            echo "RISCV_TEST_IMAGE=$native_image" >> "$GITHUB_ENV"
-            echo "RISCV_IMAGE_PLATFORM=linux/amd64" >> "$GITHUB_ENV"
-            echo "RISCV_TEST_IMAGE_PLATFORM=linux/riscv64" >> "$GITHUB_ENV"
-            echo "toolchain: cross (build $cross_image, test $native_image)"
+          if [ -n "${MUSL_CROSS_OVERRIDE:-}" ]; then
+            cross_musl_image="$MUSL_CROSS_OVERRIDE"
+          elif [ -n "${MUSL_OVERRIDE:-}" ]; then
+            cross_musl_image="${MUSL_OVERRIDE%:*}:cross-musl"
           else
-            echo "RISCV_IMAGE=$native_image" >> "$GITHUB_ENV"
-            echo "RISCV_IMAGE_PLATFORM=linux/riscv64" >> "$GITHUB_ENV"
-            echo "toolchain: native ($native_image)"
+            cross_musl_image="$owner_image:cross-musl"
           fi
+
+          if [ "${VARIANT:-glibc}" = "musl" ]; then
+            runtime_image="$musl_image"
+          else
+            runtime_image="$native_image"
+          fi
+          if [ "${TOOLCHAIN:-native}" = "cross" ]; then
+            if [ "${VARIANT:-glibc}" = "musl" ]; then
+              build_image="$cross_musl_image"
+            else
+              build_image="$cross_image"
+            fi
+            echo "RISCV_IMAGE=$build_image" >> "$GITHUB_ENV"
+            echo "RISCV_IMAGE_PLATFORM=linux/amd64" >> "$GITHUB_ENV"
+            echo "toolchain: cross ${VARIANT} (build $build_image)"
+          else
+            build_image="$runtime_image"
+            echo "RISCV_IMAGE=$build_image" >> "$GITHUB_ENV"
+            echo "RISCV_IMAGE_PLATFORM=linux/riscv64" >> "$GITHUB_ENV"
+            echo "toolchain: native ${VARIANT} (build $build_image)"
+          fi
+          echo "RISCV_TEST_IMAGE=$runtime_image" >> "$GITHUB_ENV"
+          echo "RISCV_TEST_IMAGE_PLATFORM=linux/riscv64" >> "$GITHUB_ENV"
+          echo "test: $runtime_image (${VARIANT} runtime)"
 
       # Only authenticate when a token is actually supplied. Docker never falls
       # back to anonymous once credentials exist for a registry, and the
@@ -200,6 +228,7 @@ jobs:
           key=$(python3 scripts/build_key.py \
             --pkg "${{ matrix.target.pkg }}" \
             --ver "${{ matrix.target.ver }}" \
+            --variant "${{ matrix.target.variant }}" \
             --image-id "$(docker image inspect "$RISCV_IMAGE" --format '{{.Id}}')")
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "name=${{ matrix.target.artifact }}-tree-$key" >> "$GITHUB_OUTPUT"
@@ -246,6 +275,7 @@ jobs:
           args=(
             --pkg "${{ matrix.target.pkg }}"
             --ver "${{ matrix.target.ver }}"
+            --variant "${{ matrix.target.variant }}"
             --out-dir .rendered/action
           )
           if [ -n "${PUBLISH_SCOPE:-}" ]; then
@@ -271,6 +301,9 @@ jobs:
           PHYSICAL_REGISTRY: ${{ vars.PHYSICAL_REGISTRY }}
         run: |
           set -euo pipefail
+          # The hardware action is rendered per recipe, not per ABI: a physical run
+          # verifies the published package, and one package now carries every variant
+          # (D43). Which ABIs the runner can execute is decided there (stage 6).
           args=(
             --pkg "${{ matrix.target.pkg }}"
             --ver "${{ matrix.target.ver }}"
