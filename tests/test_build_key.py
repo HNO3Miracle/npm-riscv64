@@ -274,6 +274,103 @@ class BuildKeyTests(unittest.TestCase):
         )
 
 
+class VariantKeyTests(unittest.TestCase):
+    """Two ABIs of one recipe must never share a key (D43/V8).
+
+    This is the one assertion the whole cache safety rests on: if the keys matched, the
+    musl job would restore the glibc tree, upload it as its own artifact and look green
+    while shipping the wrong binary. The rendered commands are identical today, so the
+    key has to carry the variant explicitly.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = CacheRepo(Path(self._tmp.name))
+        self.repo.root.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def two_variant_recipe(self) -> None:
+        self.repo.write(
+            "packages/widget/1.0.0/.stat",
+            """\
+upstream:
+  repo: https://github.com/example/demo
+  ref: v1.0.0
+variants: [glibc, musl]
+artifacts:
+  glibc: build/*.glibc.node
+  musl: build/*.musl.node
+npm_publish:
+  - role: main
+    name: "@demo/widget"
+    version: 1.0.0
+    dir: .
+    registry: https://example.invalid
+    generate_manifest: true
+""",
+        )
+        self.repo.write("packages/widget/1.0.0/commands/build", "npm install --ignore-scripts\n")
+        self.repo.write("packages/widget/1.0.0/commands/test", "file build/*.node\n")
+        self.repo.write(".github/templates/action.template.yml", REAL_TEMPLATE)
+        self.repo.write("mirrors.yml", (REPO_ROOT / "mirrors.yml").read_text(encoding="utf-8"))
+        self.repo.write("scripts/render.py", "print('render')\n")
+
+    @staticmethod
+    def key(root: Path, variant: str, image_id: str = "sha256:img") -> str:
+        return build_key.build_key(root, "widget", "1.0.0", image_id, variant=variant)
+
+    def test_the_two_variants_get_different_keys(self):
+        self.two_variant_recipe()
+        glibc = self.key(self.repo.root, "glibc")
+        musl = self.key(self.repo.root, "musl")
+        self.assertNotEqual(glibc, musl)
+
+    def test_the_artifact_glob_is_part_of_the_key(self):
+        # A recipe that only moves its musl glob produces a different artifact even
+        # though no command changed.
+        self.two_variant_recipe()
+        before = self.key(self.repo.root, "musl")
+        self.repo.write(
+            "packages/widget/1.0.0/.stat",
+            (self.repo.root / "packages/widget/1.0.0/.stat")
+            .read_text(encoding="utf-8")
+            .replace("build/*.musl.node", "out/*.musl.node"),
+        )
+        self.assertNotEqual(before, self.key(self.repo.root, "musl"))
+
+    def test_the_same_variant_is_stable(self):
+        self.two_variant_recipe()
+        self.assertEqual(self.key(self.repo.root, "musl"), self.key(self.repo.root, "musl"))
+
+    def test_the_publish_key_is_one_per_recipe(self):
+        # Publishing delivers the recipe - both files, one package - so the publish key
+        # must not depend on which job asks (D43/A1).
+        self.two_variant_recipe()
+        first = build_key.publish_key(self.repo.root, "widget", "1.0.0")
+        self.assertEqual(first, build_key.publish_key(self.repo.root, "widget", "1.0.0"))
+
+    def test_the_command_line_takes_the_variant(self):
+        self.two_variant_recipe()
+        import contextlib
+        import io
+
+        def printed(*args: str) -> str:
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                code = build_key.main(["--root", str(self.repo.root), "--pkg", "widget",
+                                       "--ver", "1.0.0", "--image-id", "sha256:img", *args])
+            self.assertEqual(code, 0)
+            return buffer.getvalue().strip().splitlines()[-1]
+
+        glibc = printed("--variant", "glibc")
+        musl = printed("--variant", "musl")
+        self.assertNotEqual(glibc, musl)
+        # The default is glibc, so an old caller (and an old base revision) still answers.
+        self.assertEqual(printed(), glibc)
+
+
 class RealRepositoryKeyTests(unittest.TestCase):
     """The keys of the shipped recipes must track their build inputs."""
 

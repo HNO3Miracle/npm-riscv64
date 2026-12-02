@@ -62,9 +62,19 @@ PUBLISH_STEP = "publish"
 
 
 def build_inputs(
-    root: Path, pkg: str, ver: str, template: Path | None = None
+    root: Path,
+    pkg: str,
+    ver: str,
+    template: Path | None = None,
+    variant: str = rl.DEFAULT_VARIANT,
 ) -> list[str]:
-    """Return the build-relevant text for one recipe, in a stable order."""
+    """Return the build-relevant text for one recipe, in a stable order.
+
+    ``variant`` is hashed *explicitly*, not left to the rendered text: two ABIs of one
+    recipe run the same commands today, and a shared key would let the musl job restore
+    the glibc tree - a cache that hides the very difference the job exists to produce
+    (D43/V8). The resolved artifact glob goes in for the same reason.
+    """
     import yaml
 
     root = Path(root).resolve()
@@ -76,7 +86,14 @@ def build_inputs(
     )
     action = yaml.safe_load(rendered)
 
-    parts: list[str] = []
+    # What the job is *for*. Nothing below can make this part of the key implicit.
+    stat = rl.load_stat(rl.find_target(packages, pkg, ver))
+    head: list[str] = [
+        f"variant\0{variant}",
+        f"artifact-glob\0{rl.artifact_glob(stat, variant)}",
+    ]
+
+    parts: list[str] = list(head)
     for step in action["runs"]["steps"]:
         if step.get("name") in BUILD_STEPS:
             parts.append(str(step.get("run") or ""))
@@ -160,10 +177,11 @@ def build_key(
     image_id: str = "",
     template: Path | None = None,
     extra: str = "",
+    variant: str = rl.DEFAULT_VARIANT,
 ) -> str:
     """Return a short key that identifies one build configuration."""
     digest = hashlib.sha256()
-    for part in build_inputs(root, pkg, ver, template):
+    for part in build_inputs(root, pkg, ver, template, variant):
         digest.update(part.encode("utf-8"))
         digest.update(b"\0")
     digest.update(b"\0image\0")
@@ -191,6 +209,11 @@ def main(argv: list[str] | None = None) -> int:
         help="resolved image id (docker image inspect --format '{{.Id}}')",
     )
     parser.add_argument(
+        "--variant",
+        default=rl.DEFAULT_VARIANT,
+        help=f"ABI this job builds (default: {rl.DEFAULT_VARIANT}); it is part of the key",
+    )
+    parser.add_argument(
         "--extra",
         default="",
         help="further inputs that change the build (for example render flags)",
@@ -211,9 +234,13 @@ def main(argv: list[str] | None = None) -> int:
     template = Path(args.template) if args.template else None
     try:
         if args.publish_key:
+            # The publish step delivers the recipe, not one ABI: a two-variant recipe is
+            # published once, from every variant's tree (D43/A1).
             key = publish_key(root, args.pkg, args.ver, template, args.extra)
         else:
-            key = build_key(root, args.pkg, args.ver, args.image_id, template, args.extra)
+            key = build_key(
+                root, args.pkg, args.ver, args.image_id, template, args.extra, args.variant
+            )
     except (rl.RecipeError, render.RenderError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -222,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         parts = (
             publish_inputs(root, args.pkg, args.ver, template)
             if args.publish_key
-            else build_inputs(root, args.pkg, args.ver, template)
+            else build_inputs(root, args.pkg, args.ver, template, args.variant)
         )
         for part in parts:
             print(f"--- {len(part)} chars ---")

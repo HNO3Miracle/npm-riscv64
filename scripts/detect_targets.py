@@ -254,26 +254,48 @@ def narrow_by_build_inputs(
                     return result.stdout.strip().splitlines()[-1]
             return None
 
+        def base_key_command(prefix: list[str], target: "rl.Target", variant: str) -> list[str]:
+            return [
+                *prefix, "--root", str(base_dir), "--template", template,
+                "--pkg", target.pkg, "--ver", target.ver, "--variant", variant,
+            ]
+
         kept: list[rl.Target] = []
         for target in candidates:
-            result = subprocess.run(
-                [*command_prefix, "--root", str(base_dir), "--template", template,
-                 "--pkg", target.pkg, "--ver", target.ver],
-                capture_output=True, text=True, check=False,
-            )
-            if result.returncode != 0:
-                print(
-                    f"# {target.ident}: cannot compute the base key "
-                    f"({result.stderr.strip().splitlines()[-1:] or 'no output'}), keeping it",
-                    file=sys.stderr,
-                )
-                kept.append(target)
-                continue
-            base_key = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+            # A recipe is kept when any of its ABIs drifted, and then every variant is
+            # rebuilt: the build steps are shared, so this is not split per variant
+            # (D43/V8). An unreadable .stat keeps the recipe too - it gets reported.
             try:
-                head_key = build_key.build_key(
-                    cwd, target.pkg, target.ver, template=cwd / template_path
+                variants = rl.variants_of(rl.load_stat(target))
+            except rl.RecipeError:
+                variants = [rl.DEFAULT_VARIANT]
+
+            base_keys: dict[str, str] = {}
+            missing_base = False
+            for variant in variants:
+                result = subprocess.run(
+                    base_key_command(command_prefix, target, variant),
+                    capture_output=True, text=True, check=False,
                 )
+                if result.returncode != 0:
+                    missing_base = True
+                    print(
+                        f"# {target.ident} [{variant}]: cannot compute the base key "
+                        f"({result.stderr.strip().splitlines()[-1:] or 'no output'}), keeping it",
+                        file=sys.stderr,
+                    )
+                    break
+                base_keys[variant] = (
+                    result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+                )
+
+            head_keys: dict[str, str] = {}
+            try:
+                for variant in variants:
+                    head_keys[variant] = build_key.build_key(
+                        cwd, target.pkg, target.ver,
+                        template=cwd / template_path, variant=variant,
+                    )
                 head_publish = build_key.publish_key(
                     cwd, target.pkg, target.ver, template=cwd / template_path
                 )
@@ -281,24 +303,35 @@ def narrow_by_build_inputs(
                 print(f"# {target.ident}: cannot compute the head key ({exc}), keeping it", file=sys.stderr)
                 kept.append(target)
                 continue
-            if base_key != head_key:
-                print(
-                    f"# {target.ident}: build inputs changed ({base_key or 'none'} -> {head_key})",
-                    file=sys.stderr,
-                )
+
+            if missing_base:
                 kept.append(target)
                 continue
+
+            drifted = {v: (base_keys.get(v), head_keys.get(v)) for v in variants
+                       if base_keys.get(v) != head_keys.get(v)}
+            if drifted:
+                for variant, (before, after) in drifted.items():
+                    print(
+                        f"# {target.ident} [{variant}]: build inputs changed "
+                        f"({before or 'none'} -> {after or 'none'})",
+                        file=sys.stderr,
+                    )
+                kept.append(target)
+                continue
+
+            changed_keys = ", ".join(f"{v}={head_keys[v]}" for v in variants)
             base_publish = base_publish_key(target)
             if base_publish is None:
                 print(
-                    f"# {target.ident}: build inputs unchanged (key {head_key}), "
+                    f"# {target.ident}: build inputs unchanged ({changed_keys}), "
                     "cannot compare publish inputs, skipping the build and not re-publishing",
                     file=sys.stderr,
                 )
                 continue
             if base_publish != head_publish:
                 print(
-                    f"# {target.ident}: build inputs unchanged (key {head_key}), "
+                    f"# {target.ident}: build inputs unchanged ({changed_keys}), "
                     f"publish inputs changed ({base_publish} -> {head_publish}): "
                     "restoring the cached tree and publishing only",
                     file=sys.stderr,
@@ -306,7 +339,7 @@ def narrow_by_build_inputs(
                 kept.append(rl.Target(pkg=target.pkg, ver=target.ver, path=target.path, mode="publish"))
                 continue
             print(
-                f"# {target.ident}: build inputs unchanged (key {head_key}), skipping",
+                f"# {target.ident}: build inputs unchanged ({changed_keys}), skipping",
                 file=sys.stderr,
             )
         return kept
@@ -333,13 +366,19 @@ def verify_recipes(targets: list[rl.Target]) -> list[str]:
 
 def target_payload(target: "rl.Target", stat: dict) -> dict:
     """Describe one matrix entry: everything build.yml needs to run this recipe."""
-    glob = str((stat.get("artifacts") or {}).get("path") or "")
+    glob = rl.artifact_glob(stat, target.variant)
     return {
         "pkg": target.pkg,
         "ver": target.ver,
         "dir": target.path.as_posix(),
-        "slug": f"{target.slug_pkg}/{target.slug_ver}",
+        # The job name says which ABI it builds; the recipe is the same for both.
+        "slug": f"{target.slug_pkg}/{target.slug_ver}/{target.variant}",
+        # One artifact per ABI - the name is ours, so it can say which one it holds.
         "artifact": target.artifact_name,
+        # The recipe-level name, for the publish job that collects every variant.
+        "recipe_artifact": target.recipe_artifact_name,
+        "variant": target.variant,
+        "libc": target.variant,
         # Which images the job needs: a cross recipe builds on amd64 and tests on
         # riscv64, so the workflow pulls two images instead of one.
         "toolchain": rl.toolchain_kind(stat),
@@ -423,6 +462,11 @@ def main(cwd: Path | None = None) -> int:
                 file=sys.stderr,
             )
         targets = [target for target in targets if target.mode != "publish"]
+
+    # One entry per (recipe, declared ABI). Expansion happens last: change detection,
+    # narrowing and the publish gate all work per recipe, because one directory is one
+    # release - what differs per ABI is what each job builds (D43/A1).
+    targets = rl.variant_targets(root, targets)
 
     problems = rl.repository_problems(root) + verify_recipes(targets)
     if problems:

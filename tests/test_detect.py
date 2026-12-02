@@ -251,9 +251,101 @@ class DetectOutputTests(unittest.TestCase):
             self.assertEqual(keys["publish"], "false")
             payload = json.loads(keys["targets"])
             self.assertEqual(payload[0]["pkg"], "@scope/demo")
-            self.assertEqual(payload[0]["slug"], "scope-demo/2.0.0")
+            self.assertEqual(payload[0]["slug"], "scope-demo/2.0.0/glibc")
+            self.assertEqual(payload[0]["variant"], "glibc")
+            self.assertEqual(payload[0]["recipe_artifact"], "scope-demo-2.0.0-riscv64")
             self.assertEqual(payload[0]["artifact"], "scope-demo-2.0.0-riscv64-glibc")
             self.assertEqual(payload[0]["artifact_glob"], "build/*.node")
+
+
+class VariantExpansionTests(unittest.TestCase):
+    """One recipe directory, one matrix entry per declared ABI (D43/A1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = GitFixture(Path(self.tmp.name))
+        self.repo.write(TEMPLATE, "name: x\n")
+        self.repo.write("mirrors.yml", MIRRORS)
+        self.packages = self.repo.root / "packages"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add(self, pkg: str, ver: str, stat: str) -> None:
+        base = f"packages/{pkg}/{ver}"
+        self.repo.write(f"{base}/.stat", stat)
+        self.repo.write(f"{base}/commands/build", "echo build\n")
+        self.repo.write(f"{base}/commands/test", "echo test\n")
+
+    def payloads(self) -> list[dict]:
+        targets = rl.variant_targets(
+            self.packages, [rl.Target(pkg="demo", ver="1.0.0", path=self.packages / "demo" / "1.0.0")]
+        )
+        import yaml
+
+        return [
+            dt.target_payload(target, yaml.safe_load((target.path / ".stat").read_text()))
+            for target in targets
+        ]
+
+    def test_a_single_abi_recipe_is_one_entry(self):
+        self.add("demo", "1.0.0", STAT.format(ver="1.0.0", name="demo"))
+        entries = self.payloads()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["variant"], "glibc")
+
+    def test_two_abis_are_two_entries_in_fixed_order(self):
+        self.add(
+            "demo",
+            "1.0.0",
+            """\
+upstream:
+  repo: https://github.com/example/demo
+  ref: v1.0.0
+variants: [glibc, musl]
+artifacts:
+  glibc: prebuilds/linux-riscv64/*.glibc.node
+  musl: prebuilds/linux-riscv64/*.musl.node
+npm_publish:
+  - role: main
+    name: "@demo/demo"
+    version: 1.0.0
+    dir: .
+""",
+        )
+        entries = self.payloads()
+        self.assertEqual([entry["variant"] for entry in entries], ["glibc", "musl"])
+        self.assertEqual(
+            [entry["artifact"] for entry in entries],
+            ["demo-1.0.0-riscv64-glibc", "demo-1.0.0-riscv64-musl"],
+        )
+        # The publish job collects the recipe, so that name must not carry a variant.
+        self.assertEqual({entry["recipe_artifact"] for entry in entries}, {"demo-1.0.0-riscv64"})
+        self.assertEqual(
+            [entry["artifact_glob"] for entry in entries],
+            ["prebuilds/linux-riscv64/*.glibc.node", "prebuilds/linux-riscv64/*.musl.node"],
+        )
+
+    def test_the_declaration_decides_the_order_not_the_writer(self):
+        self.add(
+            "demo",
+            "1.0.0",
+            """\
+upstream:
+  repo: https://github.com/example/demo
+  ref: v1.0.0
+variants: [musl, glibc]
+artifacts:
+  glibc: g/*.glibc.node
+  musl: m/*.musl.node
+npm_publish:
+  - role: main
+    name: "@demo/demo"
+    version: 1.0.0
+    dir: .
+""",
+        )
+        self.assertEqual([entry["variant"] for entry in self.payloads()], ["glibc", "musl"])
 
 
 class BuildInputNarrowingTests(unittest.TestCase):
