@@ -68,6 +68,27 @@ runs:
         pull_image "{{build.platform}}" "$image"
         pull_image "{{test.platform}}" "$test_image"
         mkdir -p "$GITHUB_WORKSPACE/.container-home"
+
+        # npm dependency wiring (D43). `npm install` inside a container reads this file,
+        # so the address comes from mirrors.yml instead of from each snippet, and a
+        # snippet that needs a package we published ourselves still resolves it.
+        #
+        # The baseline registry (upstream's own release, which our tarballs are built on)
+        # is a different thing and is handed over separately: in a group the same
+        # name@version would be *our* tarball, reported without any dist.integrity, so
+        # the checksum check would be skipped instead of failing. Rehearsals block the
+        # host per run rather than turning this into a variable.
+        npmrc="$GITHUB_WORKSPACE/.container-home/.npmrc"
+        printf '%s\n' 'registry={{mirror.npm.dependencies}}' > "$npmrc"
+{{#if mirror.npm.credential}}
+        # mirrors.yml declares a credential for the dependency registry. npm expands the
+        # variable itself, so the file holds the name and the environment holds the value.
+        token_env_name="{{mirror.npm.token_env}}"
+        if [ -n "${!token_env_name}" ]; then
+          printf '%s\n' "{{mirror.npm.dart}}:{{mirror.npm.auth_field}}=\${${token_env_name}}" >> "$npmrc"
+        fi
+{{/if}}
+        echo "npm dependencies: {{mirror.npm.dependencies}} (baseline: {{mirror.npm.baseline}})"
         docker run --rm --platform {{build.platform}} "$image" uname -m
 {{#if job.cross}}
         # A cross toolchain has to prove it can target riscv64 before anything else
@@ -90,6 +111,10 @@ runs:
         docker run --rm --platform {{build.platform}} \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry={{mirror.npm.dependencies}} \
+          -e npm_config_userconfig={{mirror.npm.userconfig}} \
+          -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
+          -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR={{src.dir}} -e TMP_DIR=.fetch-tmp \
           "$image" bash "/w/{{steps.dir}}/steps/fetch.sh"
@@ -105,6 +130,10 @@ runs:
         docker run --rm --platform {{build.platform}} \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry={{mirror.npm.dependencies}} \
+          -e npm_config_userconfig={{mirror.npm.userconfig}} \
+          -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
+          -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR={{src.dir}} \
           "$image" bash "/w/{{steps.dir}}/steps/patch.sh"
@@ -120,6 +149,10 @@ runs:
         docker run --rm --platform {{build.platform}} \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry={{mirror.npm.dependencies}} \
+          -e npm_config_userconfig={{mirror.npm.userconfig}} \
+          -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
+          -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/{{src.dir}}/{{upstream.subdir}}" \
           -e SRC_DIR={{src.dir}} \
 {{#if job.cross}}
@@ -129,6 +162,11 @@ runs:
 
     # 4/5 - test: runs on the target CPU even for a cross recipe, and also asserts
     # the artifact really is a RISC-V object.
+    #
+    # The test step also gets RUYI_NPM_PUBLISH: it renders the manifest a recipe asserts
+    # on, so that value has to match what the publish step will write. The three steps
+    # above do not get it, because where a package is published cannot change the
+    # artifact - and a changed variable there would change the cache key for nothing.
     #
     # RECIPE_DIR is the recipe inside the container, so a test step can read the
     # recipe's own data files: the riscv64 skip list lives next to the recipe it
@@ -142,6 +180,11 @@ runs:
         docker run --rm --platform {{test.platform}} \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry={{mirror.npm.dependencies}} \
+          -e npm_config_userconfig={{mirror.npm.userconfig}} \
+          -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
+          -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
+          -e RUYI_NPM_PUBLISH={{npm.publish.registry}} \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/{{src.dir}}/{{upstream.subdir}}" \
           -e SRC_DIR={{src.dir}} -e RECIPE_DIR="/w/{{recipe.dir}}" \
           "$image" bash "/w/{{steps.dir}}/steps/test.sh"

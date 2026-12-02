@@ -68,6 +68,19 @@ runs:
         pull_image "linux/amd64" "$image"
         pull_image "linux/riscv64" "$test_image"
         mkdir -p "$GITHUB_WORKSPACE/.container-home"
+
+        # npm dependency wiring (D43). `npm install` inside a container reads this file,
+        # so the address comes from mirrors.yml instead of from each snippet, and a
+        # snippet that needs a package we published ourselves still resolves it.
+        #
+        # The baseline registry (upstream's own release, which our tarballs are built on)
+        # is a different thing and is handed over separately: in a group the same
+        # name@version would be *our* tarball, reported without any dist.integrity, so
+        # the checksum check would be skipped instead of failing. Rehearsals block the
+        # host per run rather than turning this into a variable.
+        npmrc="$GITHUB_WORKSPACE/.container-home/.npmrc"
+        printf '%s\n' 'registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group' > "$npmrc"
+        echo "npm dependencies: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group (baseline: https://registry.npmjs.org)"
         docker run --rm --platform linux/amd64 "$image" uname -m
         # A cross toolchain has to prove it can target riscv64 before anything else
         # runs; the produced binary is checked again in the test step.
@@ -88,6 +101,10 @@ runs:
         docker run --rm --platform linux/amd64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e npm_config_userconfig=/w/.container-home/.npmrc \
+          -e RUYI_NPM_DEPENDENCIES=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR=src -e TMP_DIR=.fetch-tmp \
           "$image" bash "/w/.rendered/action/steps/fetch.sh"
@@ -102,6 +119,10 @@ runs:
         docker run --rm --platform linux/amd64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e npm_config_userconfig=/w/.container-home/.npmrc \
+          -e RUYI_NPM_DEPENDENCIES=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/src/" \
           -e SRC_DIR=src \
           -e RISCV_TARGET=riscv64gc-unknown-linux-gnu \
@@ -109,6 +130,11 @@ runs:
 
     # 4/5 - test: runs on the target CPU even for a cross recipe, and also asserts
     # the artifact really is a RISC-V object.
+    #
+    # The test step also gets RUYI_NPM_PUBLISH: it renders the manifest a recipe asserts
+    # on, so that value has to match what the publish step will write. The three steps
+    # above do not get it, because where a package is published cannot change the
+    # artifact - and a changed variable there would change the cache key for nothing.
     #
     # RECIPE_DIR is the recipe inside the container, so a test step can read the
     # recipe's own data files: the riscv64 skip list lives next to the recipe it
@@ -122,6 +148,11 @@ runs:
         docker run --rm --platform linux/riscv64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e npm_config_userconfig=/w/.container-home/.npmrc \
+          -e RUYI_NPM_DEPENDENCIES=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
+          -e RUYI_NPM_PUBLISH=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/ \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/src/" \
           -e SRC_DIR=src -e RECIPE_DIR="/w/packages/rolldown/1.3.3" \
           "$image" bash "/w/.rendered/action/steps/test.sh"

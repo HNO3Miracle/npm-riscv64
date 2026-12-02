@@ -62,6 +62,11 @@ class CacheRepo:
         # The real template: the key hashes what rendering produces, so a stub would
         # not exercise the code path the workflow uses.
         self.write(".github/templates/action.template.yml", REAL_TEMPLATE)
+        # The renderer reads mirrors.yml for the npm addresses it renders; a key with
+        # them missing is not a key the workflow could ever compute.
+        self.write(
+            "mirrors.yml", (REPO_ROOT / "mirrors.yml").read_text(encoding="utf-8")
+        )
         self.write("scripts/render.py", "print('render')\n")
         self.write("docker/toolchain.Dockerfile", "FROM debian:trixie-slim\n")
 

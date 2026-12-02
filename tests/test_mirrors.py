@@ -12,6 +12,7 @@ What these tests protect (.dsh/plan.md D43):
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -253,6 +254,55 @@ class HelperTests(unittest.TestCase):
             config.npm.npmrc(),
             f"registry={config.npm.dependencies}\n",
         )
+
+
+class DartCrossCheckTests(unittest.TestCase):
+    """The Python and shell copies of npm's credential key must agree.
+
+    ``scripts/auth_function.sh`` writes it for the publish step and ``mirrors.nerf_dart``
+    writes it for dependency installs. Two copies of a rule that subtle (npm treats the
+    URL as a file name and drops the last segment without a trailing slash) would drift,
+    so the shell one is executed here and compared.
+    """
+
+    def shell_line(self, registry: str, token_env: str = "TOKEN") -> str:
+        script = textwrap.dedent(
+            f"""\
+            set -euo pipefail
+            NPM_CONFIG_USERCONFIG=$(mktemp)
+            log() {{ :; }}
+            source "{REPO_ROOT / "scripts/auth_function.sh"}"
+            TOKEN=secret setup_auth "{registry}" TOKEN token
+            cat "$NPM_CONFIG_USERCONFIG"
+            """
+        )
+        result = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_the_same_key_for_a_publish_registry(self) -> None:
+        for registry in (
+            "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+            "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local",
+            "https://registry.npmjs.org",
+        ):
+            with self.subTest(registry=registry):
+                expected = f"{mo.nerf_dart(registry)}:_authToken=${{TOKEN}}"
+                self.assertEqual(self.shell_line(registry), expected)
+
+    def test_basic_auth_uses_the_auth_key(self) -> None:
+        config = mo.MirrorConfig(
+            npm=mo.NpmWiring(
+                dependencies="https://h.example.com/repo/",
+                baseline="https://registry.npmjs.org",
+                publish="https://h.example.com/repo/",
+                auth="basic",
+                token_env="TOKEN",
+            ),
+            out_of_scope=("crates.io",),
+        )
+        self.assertEqual(config.npm.auth_field, "_auth")
+        self.assertTrue(config.npm.needs_credential)
 
 
 class PublishConsistencyTests(unittest.TestCase):

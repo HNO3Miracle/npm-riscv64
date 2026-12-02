@@ -121,10 +121,19 @@ def read(path):
     return Path(path).read_text(encoding="utf-8")
 
 
+MIRRORS = (ROOT / "mirrors.yml").read_text(encoding="utf-8")
+
+
+def write_mirrors(root) -> None:
+    """A fixture repository is a repository: the renderer reads mirrors.yml."""
+    (Path(root) / "mirrors.yml").write_text(MIRRORS, encoding="utf-8")
+
+
 class PhysicalTemplateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dsh-physical-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_mirrors(self.tmp)
         stage_recipe(self.tmp)
 
     def test_the_action_only_installs_and_verifies(self):
@@ -338,6 +347,7 @@ class PhysicalConfigValidationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dsh-physical-stat-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_mirrors(self.tmp)
 
     def _stat_problems(self, text):
         """The validator's answer for a stat file: a list of problems, empty when fine."""
@@ -495,6 +505,7 @@ class InstallStepTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dsh-install-step-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_mirrors(self.tmp)
         stage_recipe(self.tmp)
         self.outputs = render_physical(self.tmp)
         self.install = self.outputs["steps/install.sh"]

@@ -116,6 +116,23 @@ def host_from_pattern(value: str) -> str:
     return text.split("/", 1)[0].split("@")[-1].split(":")[0].lower()
 
 
+def nerf_dart(url: str) -> str:
+    """The credential key npm derives from a registry URL, with the scheme removed.
+
+    npm looks credentials up by the registry it talks to, path included, and treats the
+    URL as a file when it has no trailing slash, dropping the last segment. ``//host``
+    and ``//host/repository/name/`` are therefore different keys for different requests.
+    ``scripts/auth_function.sh`` writes the same key for the publish step; the two are
+    cross-checked by a test so the copies cannot drift.
+    """
+    text = str(url).strip()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("?", 1)[0]
+    dart = "//" + text
+    return dart if dart.endswith("/") else dart + "/"
+
+
 @dataclass(frozen=True)
 class NpmWiring:
     """The three npm registries a build can touch, plus how it authenticates."""
@@ -138,11 +155,21 @@ class NpmWiring:
     def npmrc(self) -> str:
         """The `.npmrc` body for dependency installs.
 
-        Only the registry line: the credential, when there is one, is appended by the
-        same ``setup_auth`` helper the publish step uses (scripts/auth_function.sh), so a
-        second copy of the nerf-dart logic cannot drift from the first.
+        The credential line is appended by the action, from the variable this file names:
+        ``<dart>:_authToken=${VAR}`` (or ``:_auth`` for basic), where npm expands the
+        variable itself. Same shape as ``scripts/auth_function.sh`` writes for publishing,
+        and a test pins the two against each other.
         """
         return f"registry={self.dependencies}\n"
+
+    @property
+    def needs_credential(self) -> bool:
+        return self.auth != DEFAULT_AUTH and bool(self.token_env)
+
+    @property
+    def auth_field(self) -> str:
+        """The `.npmrc` key npm reads, without the ``:`` that separates it from the dart."""
+        return "_auth" if self.auth == "basic" else "_authToken"
 
 
 @dataclass(frozen=True)
@@ -163,6 +190,22 @@ class MirrorConfig:
         return any(host_matches(url, host) for host in self.out_of_scope_hosts())
 
 
+def locate(root: Path) -> Path | None:
+    """Find ``mirrors.yml`` for ``root``.
+
+    ``root`` is usually the ``packages/`` directory (that is what the renderer and the
+    change detector take), while the wiring describes the project and lives one level up
+    at the repository root. Both are searched, nearest first, so a checkout works
+    wherever a caller starts from.
+    """
+    root = Path(root)
+    for candidate in (root, root.parent):
+        path = candidate / MIRRORS_FILE
+        if path.is_file():
+            return path
+    return None
+
+
 def _require_mapping(value: object, where: str) -> dict:
     if not isinstance(value, dict):
         raise MirrorsError(f"{where} must be a mapping")
@@ -177,11 +220,14 @@ def load(root: Path, environ: dict[str, str] | None = None) -> MirrorConfig:
     """
     import yaml
 
-    path = Path(root) / MIRRORS_FILE
-    if not path.is_file():
+    root = Path(root)
+    path = locate(root)
+    if path is None:
+        searched = ", ".join(str(candidate / MIRRORS_FILE) for candidate in (root, root.parent))
         raise MirrorsError(
-            f"{MIRRORS_FILE} is missing ({path}): the build reads npm dependencies from "
-            "it, and guessing a registry is not allowed (see .dsh/plan.md D43)"
+            f"{MIRRORS_FILE} is missing (looked at {searched}): the build reads npm "
+            "dependencies from it, and guessing a registry is not allowed "
+            "(see .dsh/plan.md D43)"
         )
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}

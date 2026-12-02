@@ -17,6 +17,16 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+MIRRORS = (REPO_ROOT / "mirrors.yml").read_text(encoding="utf-8")
+
+
+def write_mirrors(root) -> None:
+    """A fixture repository is a repository: the renderer reads mirrors.yml."""
+    (Path(root) / "mirrors.yml").write_text(MIRRORS, encoding="utf-8")
+
+
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
 import detect_targets as dt  # noqa: E402
 import recipe_lib as rl  # noqa: E402
 
@@ -95,6 +105,7 @@ class DetectTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = GitFixture(Path(self.tmp.name))
         self.repo.write(TEMPLATE, "name: x\n")
+        self.repo.write("mirrors.yml", MIRRORS)
         self.repo.recipe("plain", "1.0.0")
         self.repo.recipe("@scope/demo", "2.0.0")
         self.repo.recipe("plain", "1.1.0")
@@ -265,6 +276,7 @@ class BuildInputNarrowingTests(unittest.TestCase):
             if path.is_file() and path.suffix in {".py", ".sh", ".mjs"}:
                 self.repo.write(f"scripts/{path.name}", path.read_text(encoding="utf-8"))
         self.repo.write(TEMPLATE, (REPO_ROOT / TEMPLATE).read_text(encoding="utf-8"))
+        self.repo.write("mirrors.yml", MIRRORS)
         self.repo.recipe("plain", "1.0.0")
         self.repo.recipe("@scope/demo", "2.0.0")
         base = self.repo.commit("base")

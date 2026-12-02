@@ -32,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_patches  # noqa: E402
+import mirrors as mo  # noqa: E402
 import recipe_lib as rl  # noqa: E402
 
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z0-9_.\-]+)\s*\}\}")
@@ -267,10 +268,22 @@ def _npm_fn(stat: dict) -> str:
         )
     name = _sh_single(str(npm.get("name", "")))
     version = _sh_single(str(npm.get("version", "")))
-    registry = _sh_single(str(npm.get("registry") or "https://registry.npmjs.org"))
+    # The baseline is upstream's own release, never the group: in a group the same
+    # name@version is the tarball this project publishes, and the group reports no
+    # dist.integrity, so the checksum below would be skipped rather than fail
+    # (mirrors.yml, .dsh/plan.md D43, measured 2026-12-02). A recipe may pin its own
+    # registry, which is the one case where a literal URL belongs here.
+    pinned = str(npm.get("registry") or "").strip()
+    if pinned:
+        registry_line = f"  local registry={_sh_single(pinned)}"
+    else:
+        registry_line = (
+            '  local registry="${RUYI_NPM_BASELINE:?npm baseline registry is not set; '
+            'it comes from mirrors.yml}"'
+        )
     return f"""fetch_npm() {{
-  echo "  [fetch] route npm: {name}@{version} from {registry}"
-  local registry='{registry}'
+  {registry_line}
+  echo "  [fetch] route npm: {name}@{version} from $registry"
   local encoded tarball integrity tgz="$TMP_DIR/npm-package.tgz"
   encoded=$(printf '%s' '{name}' | sed 's|/|%2F|g')
   # Resolve dist.tarball through the registry metadata API; never build URLs by hand.
@@ -649,6 +662,20 @@ def is_physical_template(template_name: str) -> bool:
     return template_name.endswith("physical.template.yml")
 
 
+def resolve_publish_registry(stat: dict, mirror: mo.MirrorConfig | None) -> str:
+    """The registry the publish step (and the test step's own installs) should use.
+
+    Recipes declare it per entry in .stat; mirrors.yml is the project-wide value and the
+    lint requires the two to agree, so taking the first entry here keeps a local
+    ``--publish-registry`` override working without a second source of truth.
+    """
+    entries = [e for e in (stat.get("npm_publish") or []) if isinstance(e, dict)]
+    configured = str(entries[0].get("registry") or "") if entries else ""
+    if configured:
+        return normalize_registry(configured)
+    return normalize_registry(mirror.npm.publish if mirror else "")
+
+
 def build_variables(
     target: rl.Target,
     stat: dict,
@@ -656,6 +683,7 @@ def build_variables(
     recipe_dir: str,
     steps_dir: str,
     template_name: str = "action.template.yml",
+    mirror: mo.MirrorConfig | None = None,
 ) -> tuple[dict, dict[str, str]]:
     variables: dict = {}
     flatten("", stat, variables)
@@ -715,6 +743,25 @@ def build_variables(
             "riscv.triple": RISCV_TARGET_TRIPLE,
         }
     )
+
+    # npm wiring (D43): the addresses come from mirrors.yml, and every container run is
+    # handed them, so no snippet has to know where a registry lives. Only addresses are
+    # rendered - what the registry *contains* never enters the build key here, though a
+    # changed address does, which is what makes a mirror swap rebuild rather than reuse.
+    if mirror is not None:
+        variables.update(
+            {
+                "mirror.npm.dependencies": mirror.npm.dependencies,
+                "mirror.npm.baseline": mirror.npm.baseline,
+                "mirror.npm.publish": mirror.npm.publish,
+                "mirror.npm.userconfig": mo.NPMRC_PATH_IN_CONTAINER,
+                "mirror.npm.credential": mirror.npm.needs_credential,
+                "mirror.npm.token_env": mirror.npm.token_env,
+                "mirror.npm.dart": mo.nerf_dart(mirror.npm.dependencies),
+                "mirror.npm.auth_field": mirror.npm.auth_field,
+                "npm.publish.registry": resolve_publish_registry(stat, mirror),
+            }
+        )
 
     artifact_glob = str((stat.get("artifacts") or {}).get("path") or "")
     physical_section = stat.get("physical") if isinstance(stat.get("physical"), dict) else {}
@@ -889,11 +936,17 @@ def render_target(
     if problems:
         raise RenderError("\n".join(problems))
 
+    try:
+        mirror = mo.load(root)
+    except mo.MirrorsError as exc:
+        problems.append(f"{target.ident}: {exc}")
+        raise RenderError("\n".join(problems)) from exc
+
     recipe_dir = rl.relative_recipe_dir(root, target)
     if steps_dir is None:
         steps_dir = f".rendered/{target.slug_pkg}/{target.slug_ver}"
     variables, scripts = build_variables(
-        target, stat, layers, recipe_dir, steps_dir, template_name
+        target, stat, layers, recipe_dir, steps_dir, template_name, mirror
     )
     text = template.read_text(encoding="utf-8")
     rendered = render_template(text, variables, allow_unresolved=allow_unresolved)
