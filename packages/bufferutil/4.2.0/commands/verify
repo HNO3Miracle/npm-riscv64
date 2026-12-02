@@ -103,7 +103,21 @@ executed_abi="${executed_abi##*.}"
 executed_abi="${executed_abi%%.*}"
 for abi in glibc musl; do
   companion="$pkg_dir/prebuilds/linux-riscv64/$pkg.$abi.node"
-  [ -f "$companion" ] || continue
+  if [ ! -f "$companion" ]; then
+    # Declared but absent is a defect: the publish job merges every variant's tree into
+    # one package, so a package that promises two ABIs and carries one is broken. An
+    # ABI the recipe does not declare is simply not part of this package.
+    case " ${PHYSICAL_UNVERIFIED_VARIANTS:-} " in
+      *" $abi "*)
+        physical_check "companion-$abi" error "$(basename "$companion") is missing, but the recipe declares $abi"
+        exit 14
+        ;;
+      *)
+        physical_check "companion-$abi" unknown "not a declared ABI of this package"
+        continue
+        ;;
+    esac
+  fi
   if ! physical_elf "$companion"; then
     physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
     exit 14

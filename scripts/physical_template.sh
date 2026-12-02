@@ -313,7 +313,10 @@ environment_gate() {
   # SIGPIPE (141) - which would be reported as a broken artifact rather than a broken
   # idiom. Different architectures name the fields differently, so both spellings are
   # tried; riscv64 has `isa`, x86 has `model name`.
-  local model isa
+  # `local x` declares the variable *unset*, and `set -u` then aborts on the first read
+  # (`[ -z "$model" ]` below) - which is how this wrapper failed the first time it ran
+  # on a machine with no /proc/device-tree/model. Initialise to empty, not just declare.
+  local model="" isa=""
   if [ -r /proc/cpuinfo ]; then
     isa="$(cpuinfo_field 'isa')"
   fi

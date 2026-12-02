@@ -21,6 +21,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,8 @@ import textwrap
 import threading
 import unittest
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -142,9 +145,9 @@ class PhysicalTemplateTests(unittest.TestCase):
         text = read(action)
         # GitHub expressions (`${{ inputs.plan }}`) stay in the output by design; a
         # template placeholder that survived looks like `{{pkg.name}}`.
-        leftovers = [m for m in __import__("re").findall(r"(?<!\$)\{{[a-zA-Z_.]+\}}", text)]
+        leftovers = [m for m in re.findall(r"(?<!\$)\{{[a-zA-Z_.]+\}}", text)]
         self.assertEqual(leftovers, [], "the rendered action still holds a placeholder")
-        doc = __import__("yaml").safe_load(text)
+        doc = yaml.safe_load(text)
         names = [step.get("name") for step in doc["runs"]["steps"]]
         self.assertEqual(names, ["verify on hardware"], names)
         step = doc["runs"]["steps"][0]
@@ -224,6 +227,23 @@ class PhysicalTemplateTests(unittest.TestCase):
         # And the report keeps the distinction.
         self.assertIn("variants: {", wrapper)
         self.assertIn("unverified:", wrapper)
+
+    def test_no_local_declaration_is_read_before_it_is_set(self):
+        # `local x` declares a variable *unset*, and the wrapper runs under `set -u`, so a
+        # bare declaration read before assignment aborts the step ("model: unbound
+        # variable") - which is exactly how the first real hardware rehearsal failed.
+        wrapper = (ROOT / "scripts" / "physical_template.sh").read_text(encoding="utf-8")
+        bare = re.findall(r"^\s*local\s+([a-z_]+(?:\s+[a-z_]+)*)$", wrapper, re.MULTILINE)
+        self.assertTrue(bare, "the wrapper no longer declares locals; is this test still meaningful?")
+        for group in bare:
+            first = group.split()[0]
+            # A declaration is fine when the same line assigns (`local x="…"`), which the
+            # regex above does not match - these are the bare ones.
+            assignment = re.search(r"local\s+%s=" % re.escape(first), wrapper)
+            self.assertIsNone(
+                assignment,
+                "local %s is declared twice; the bare declaration would shadow it" % first,
+            )
 
     def test_a_single_abi_recipe_promises_no_unverified_variant(self):
         outputs = render_physical(self.tmp)
