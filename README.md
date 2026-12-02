@@ -65,12 +65,15 @@ repository.
      ├──> .rendered/action/    action.yml + steps/{fetch,patch,build,test,publish}.sh
      └──> physical-action/     action.yml + steps/install.sh, physical.sh, verify.sh
 
-  simulated pipeline - .github/workflows/build.yml, one matrix job per recipe
+  simulated pipeline - .github/workflows/build.yml
+    A  matrix job per (recipe, ABI): a recipe that declares variants: [glibc, musl]
+       is two jobs, one package
     1  fetch    the upstream tree: clone at the ref .stat pins      commands/fetch
     2  patch    the recipe's patches/*.patch, when it has any       commands/patch
-    3  build    inside the riscv64 image                            commands/build
-    4  test     inside the riscv64 image                            commands/test
+    3  build    inside the image of its toolchain and ABI           commands/build
+    4  test     inside the runtime of that ABI (a mismatch fails)   commands/test
     5  cache    hit -> restore the tree; miss -> upload it          the build key
+    B  one publish job per recipe, after every ABI of it is built
     6  publish  npm publish --force, then read back what is served  commands/publish
     7  report   publish-reports/<pkg>.json: {digest, served}        steps/publish.sh
        artifact: whatever .stat artifacts.path names - a prebuild, a binding package,
@@ -85,6 +88,11 @@ repository.
    11  verify   the recipe's own proof that it works here           commands/verify
    12  report   physical-report-<pkg>.json + the job summary        physical.sh
 ```
+
+Publishing waits for every ABI of the recipe because a published package is one
+package: two prebuilds of the same version ship together in one tarball, and rolldown's
+wrapper lists both platform packages (`scripts/assert_variants.py` checks that the
+assembled tree really holds one artifact per declared ABI before anything is published).
 
 Every recipe takes exactly this path; what differs between them is only what the
 recipe says: which snippets it carries (`commands/patch` exists only for recipes with

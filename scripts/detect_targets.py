@@ -10,7 +10,9 @@ pull-request and the post-merge workflow:
 
 Output (``GITHUB_OUTPUT``)::
 
-    targets=[{"pkg":"bufferutil","ver":"4.2.0","dir":"packages/...","slug":"..."}]
+    targets=[{"pkg":"bufferutil","ver":"4.2.0","dir":"packages/...","slug":"...",
+              "variant":"glibc","artifact":"bufferutil-4.2.0-riscv64-glibc",...}]
+    publish_targets=[{"pkg":"bufferutil","ver":"4.2.0","variants":["glibc","musl"],...}]
     has_targets=true
     self_check=true|false
 
@@ -389,6 +391,39 @@ def target_payload(target: "rl.Target", stat: dict) -> dict:
     }
 
 
+def recipe_payloads(payload: list[dict]) -> list[dict]:
+    """Collapse the per-ABI matrix entries into one entry per recipe, for publishing.
+
+    The publish job needs to know which ABIs it should find in the tree it assembles,
+    and it must be able to tell that a variant is missing instead of publishing a
+    package that silently lost a binary (D43/A1).
+    """
+    by_recipe: dict[tuple[str, str], dict] = {}
+    for entry in payload:
+        key = (str(entry.get("pkg")), str(entry.get("ver")))
+        bucket = by_recipe.get(key)
+        if bucket is None:
+            slug = f"{entry.get('slug', '')}".rsplit("/", 1)[0]
+            bucket = {
+                "pkg": entry.get("pkg"),
+                "ver": entry.get("ver"),
+                "dir": entry.get("dir"),
+                "slug": slug,
+                "recipe_artifact": entry.get("recipe_artifact"),
+                "toolchain": entry.get("toolchain"),
+                "mode": entry.get("mode", "build"),
+                "variants": [],
+            }
+            by_recipe[key] = bucket
+        variant = str(entry.get("variant"))
+        if variant not in bucket["variants"]:
+            bucket["variants"].append(variant)
+        # A build anywhere in the recipe means the tree has to be built, not restored.
+        if entry.get("mode", "build") == "build":
+            bucket["mode"] = "build"
+    return [by_recipe[key] for key in sorted(by_recipe)]
+
+
 def main(cwd: Path | None = None) -> int:
     cwd = Path(cwd or Path.cwd())
     root_option = os.environ.get("RECIPE_ROOT", DEFAULT_ROOT)
@@ -484,11 +519,17 @@ def main(cwd: Path | None = None) -> int:
             return 1
         payload.append(target_payload(t, stat))
     compact = json.dumps(payload, separators=(",", ":"))
+    # Publishing is one job per recipe, not one per ABI (D43/A1): a published package
+    # carries every variant's files, so it can only be assembled once all of them are
+    # built. The publish matrix is therefore the recipe-level view of the same payload.
+    publish_payload = recipe_payloads(payload)
+    publish_targets = json.dumps(publish_payload, separators=(",", ":"))
     # publish is only allowed after the merge lands on the default branch (D5), or when
     # an operator explicitly asks for a re-delivery of the cached trees.
-    publish = "true" if (publish_allowed and payload) else "false"
+    publish = "true" if (publish_allowed and publish_payload) else "false"
     outputs = {
         "targets": compact,
+        "publish_targets": publish_targets,
         "has_targets": "true" if payload else "false",
         "self_check": "true" if self_check else "false",
         "publish": publish,
@@ -497,7 +538,12 @@ def main(cwd: Path | None = None) -> int:
 
     print(f"# event={event} changed={len(changed)} targets={len(payload)} self_check={self_check}")
     for entry in payload:
-        print(f"  - {entry['pkg']}@{entry['ver']}  ({entry['dir']})  [{entry['mode']}]")
+        print(f"  - {entry['pkg']}@{entry['ver']} [{entry['variant']}]  ({entry['dir']})  [{entry['mode']}]")
+    for entry in publish_payload:
+        print(
+            f"  publish {entry['pkg']}@{entry['ver']} after "
+            f"{'+'.join(entry['variants'])}  ({entry['recipe_artifact']})"
+        )
 
     for key, value in outputs.items():
         print(f"{key}={value}")

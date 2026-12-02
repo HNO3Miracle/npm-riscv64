@@ -52,6 +52,7 @@ jobs:
     runs-on: ${{ vars.RISCV_RUNNER || 'ubuntu-latest' }}
     outputs:
       targets: ${{ steps.detect.outputs.targets }}
+      publish_targets: ${{ steps.detect.outputs.publish_targets }}
       has_targets: ${{ steps.detect.outputs.has_targets }}
       self_check: ${{ steps.detect.outputs.self_check }}
       publish: ${{ steps.detect.outputs.publish }}
@@ -262,9 +263,11 @@ jobs:
       # workspace, and `uses:` does not accept expressions.
       #
       # PUBLISH_SCOPE / PUBLISH_REGISTRY are optional repository variables, for
-      # pointing a build at a different registry or scope than the recipe names
-      # (a GitHub Packages target needs PUBLISH_SCOPE == the repository owner).
-      # The recipes themselves stay unchanged.
+      # pointing a recipe at a different registry or scope than it names (a GitHub
+      # Packages target needs PUBLISH_SCOPE == the repository owner). The recipes
+      # themselves stay unchanged. They matter here as well as in the publish job: the
+      # test step renders the manifest it asserts on, so it has to name the same
+      # registry the publish step will write.
       - name: Render composite action
         env:
           PUBLISH_SCOPE: ${{ vars.PUBLISH_SCOPE }}
@@ -292,40 +295,19 @@ jobs:
           fi
           python3 scripts/render.py "${args[@]}"
 
-      # The hardware run (.dsh/plan.md D41) does not build anything, so it needs the
-      # action rendered from this very commit, not from whatever main holds later. It
-      # is uploaded per recipe and downloaded by verify-physical.yml.
-      - name: Render the hardware action
-        if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
-        env:
-          PHYSICAL_REGISTRY: ${{ vars.PHYSICAL_REGISTRY }}
-        run: |
-          set -euo pipefail
-          # The hardware action is rendered per recipe, not per ABI: a physical run
-          # verifies the published package, and one package now carries every variant
-          # (D43). Which ABIs the runner can execute is decided there (stage 6).
-          args=(
-            --pkg "${{ matrix.target.pkg }}"
-            --ver "${{ matrix.target.ver }}"
-            --template .github/templates/physical.template.yml
-            --out-dir physical-action
-          )
-          if [ -n "${PHYSICAL_REGISTRY:-}" ]; then
-            args+=(--physical-registry "$PHYSICAL_REGISTRY")
-          fi
-          python3 scripts/render.py "${args[@]}"
-
+      # This job builds and tests one ABI and never delivers: publishing is a separate
+      # job, because a published package carries every variant's files and only exists
+      # once all of them are in one tree (D43/A1).
+      #
+      # A "publish" target means only the delivery changed. Its tree is restored above
+      # and re-packed for the publish job; nothing is fetched, built or tested again.
       - name: Run composite action
+        if: matrix.target.mode != 'publish'
         uses: ./.rendered/action
         with:
-          # Publishing is gated three times: the workflow decides (main only), the
-          # repository variable can veto it, and the action only publishes when the
-          # input says so.
-          publish: ${{ needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true' }}
+          publish: false
           reuse: ${{ steps.reuse.outputs.hit == 'true' }}
-          # A "publish" target means only the delivery changed: the cached tree is
-          # restored above and nothing is fetched, built or tested again.
-          publish_only: ${{ matrix.target.mode == 'publish' }}
+          publish_only: false
         env:
           # The recipes read NODE_AUTH_TOKEN (npm's canonical variable) and say how
           # to use it, so the secret only has to hold the credential. The test
@@ -345,8 +327,10 @@ jobs:
       # The tree is the cache unit, not just the artifact: publish needs the source
       # tree as well, and the test step needs node_modules to resolve the prebuild
       # the way a consumer would. .git is the only thing left out.
+      # The tree is packed even on a cache hit: the publish job assembles one tree from
+      # every variant's tree, so it needs this job's copy in this run (D43/A1). A
+      # publish-only target has nothing to build and reaches here with a restored tree.
       - name: Pack build tree
-        if: steps.reuse.outputs.hit != 'true'
         run: |
           set -euo pipefail
           # Cargo's target/ is pure build scratch: on a cache hit the build is skipped
@@ -358,7 +342,6 @@ jobs:
           ls -lh "${{ steps.cache.outputs.name }}.tar.gz"
 
       - name: Upload build tree
-        if: steps.reuse.outputs.hit != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.cache.outputs.name }}
@@ -366,18 +349,125 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
+  # Publishing is one job per recipe, after every ABI of that recipe is built (D43/A1).
+  #
+  # A published package is one package: bufferutil 4.2.0 carries the glibc prebuild and
+  # the musl prebuild in one tarball, and rolldown's wrapper lists both platform
+  # packages. Two variant jobs each hold half of that, so delivery has to happen where
+  # both halves are present - here, from every variant's tree.
+  publish:
+    name: publish (${{ matrix.publish.slug }})
+    needs: [detect, build]
+    if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
+    runs-on: ${{ vars.RISCV_RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        publish: ${{ fromJSON(needs.detect.outputs.publish_targets) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Every variant's tree, merged into one workspace. The names carry the build key,
+      # which this job cannot compute (the key includes the image id), so they are
+      # matched by prefix instead: the pattern is the recipe-level artifact name, which
+      # no variant job can collide with.
+      - name: Collect the built trees
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ matrix.publish.recipe_artifact }}-tree-*
+          path: .trees
+          merge-multiple: true
+
+      - name: Assemble the tree
+        env:
+          PKG: ${{ matrix.publish.pkg }}
+          VER: ${{ matrix.publish.ver }}
+          VARIANTS: ${{ join(matrix.publish.variants, ' ') }}
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          count=0
+          for tarball in .trees/*.tar.gz; do
+            [ -f "$tarball" ] || continue
+            count=$((count + 1))
+            echo "unpacking $(basename "$tarball")"
+            # --no-same-owner: the tree must belong to the runner, whoever packed it.
+            tar xzf "$tarball" -C src --no-same-owner
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "ERROR: no build tree was uploaded for $PKG@$VER" >&2
+            echo "  publishing from a tree that does not exist would ship nothing." >&2
+            exit 1
+          fi
+          echo "assembled $PKG@$VER from $count tree(s): $VARIANTS"
+          # The set has to match what the recipe declares: a package published with one
+          # binary while `.stat` promises two is the silent half-support this design
+          # exists to prevent.
+          python3 scripts/assert_variants.py --pkg "$PKG" --ver "$VER" \
+            --tree src --variants $VARIANTS
+
+      # The action is rendered for the recipe, not for one ABI: the publish step
+      # delivers the packages the recipe declares.
+      - name: Render composite action
+        env:
+          PUBLISH_SCOPE: ${{ vars.PUBLISH_SCOPE }}
+          PUBLISH_REGISTRY: ${{ vars.PUBLISH_REGISTRY }}
+        run: |
+          set -euo pipefail
+          args=(
+            --pkg "${{ matrix.publish.pkg }}"
+            --ver "${{ matrix.publish.ver }}"
+            --out-dir .rendered/action
+          )
+          if [ -n "${PUBLISH_SCOPE:-}" ]; then
+            echo "rewriting publish scope to @$PUBLISH_SCOPE"
+            args+=(--publish-scope "$PUBLISH_SCOPE")
+          fi
+          if [ -n "${PUBLISH_REGISTRY:-}" ]; then
+            echo "rewriting publish registry to $PUBLISH_REGISTRY"
+            args+=(--publish-registry "$PUBLISH_REGISTRY")
+          fi
+          python3 scripts/render.py "${args[@]}"
+
+      # The hardware run (.dsh/plan.md D41) does not build anything, so it needs the
+      # action rendered from this very commit, not from whatever main holds later. It
+      # is uploaded per recipe and downloaded by verify-physical.yml.
+      - name: Render the hardware action
+        env:
+          PHYSICAL_REGISTRY: ${{ vars.PHYSICAL_REGISTRY }}
+        run: |
+          set -euo pipefail
+          args=(
+            --pkg "${{ matrix.publish.pkg }}"
+            --ver "${{ matrix.publish.ver }}"
+            --template .github/templates/physical.template.yml
+            --out-dir physical-action
+          )
+          if [ -n "${PHYSICAL_REGISTRY:-}" ]; then
+            args+=(--physical-registry "$PHYSICAL_REGISTRY")
+          fi
+          python3 scripts/render.py "${args[@]}"
+
+      # publish_only + reuse: the tree is here, nothing is fetched, built or tested
+      # again - and no container runs, so the action skips resolving images.
+      - name: Publish
+        uses: ./.rendered/action
+        with:
+          publish: true
+          reuse: true
+          publish_only: true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_PUBLISH_TOKEN }}
+
       # What the publish step learned, for the hardware run: the digest it uploaded and
-      # whether the registry could confirm serving it.
-      #
-      # The name comes from matrix.target.artifact, not matrix.target.slug: slug is
-      # "pkg/version" (readable in job names) and a slash is not allowed in an artifact
-      # name. The paths below are plain directories on purpose - upload-artifact skips
-      # hidden files and directories, so a ".physical-action" path uploads nothing.
+      # whether the registry could confirm serving it. The paths are plain directories
+      # on purpose - upload-artifact skips hidden ones, so ".physical-action" uploads
+      # nothing.
       - name: Upload publish report
-        if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: publish-report-${{ matrix.target.artifact }}
+          name: publish-report-${{ matrix.publish.recipe_artifact }}
           path: publish-reports/*.json
           if-no-files-found: warn
           retention-days: 30
@@ -385,19 +475,17 @@ jobs:
       # Kept only when the publish report says the registry serves nothing checkable
       # (`served: unverified`); otherwise this upload finds no files and is skipped.
       - name: Upload fallback tarball
-        if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: physical-tarball-${{ matrix.target.artifact }}
+          name: physical-tarball-${{ matrix.publish.recipe_artifact }}
           path: physical-tarball/*.tgz
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Upload the hardware action
-        if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: physical-action-${{ matrix.target.artifact }}
+          name: physical-action-${{ matrix.publish.recipe_artifact }}
           path: physical-action
           if-no-files-found: error
           retention-days: 30

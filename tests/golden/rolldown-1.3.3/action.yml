@@ -43,6 +43,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # publish-only runs no container at all: the tree is present and nothing is
+        # fetched, built or tested, so resolving and pulling images here would be pure
+        # cost (D43/A1 - publishing has its own job now).
+        if [ "${{ inputs.publish_only }}" = "true" ]; then
+          echo "publish-only: no container runs, so no images to resolve"
+          mkdir -p "$GITHUB_WORKSPACE/.container-home"
+          exit 0
+        fi
         image="${RISCV_IMAGE:-npm-riscv64/toolchain:cross}"
         test_image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}}"
         echo "build image: $image (linux/amd64) via cross toolchain"

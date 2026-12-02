@@ -569,7 +569,39 @@ compares the base commit's own `scripts/build_key.py` when that revision shipped
 renders the base tree instead. Whenever the comparison is impossible - no base commit,
 unreadable recipe, unusable checkout - every candidate is kept.
 
-`scripts/**` also keeps the renderer self-check (`--check-all`) running.
+`scripts/**` also keeps the renderer self-check (`--check-all`) running, plus the
+`check_mirrors` lint (§13).
+
+Detection works per **recipe**; the matrix then expands to one entry per declared ABI
+(§2 `variants`). A recipe is kept when any of its ABIs drifted, and then every variant is
+rebuilt - the build steps are shared, so the narrowing is not split per ABI (D43/V8).
+
+### 8.1 Publishing is its own job
+
+A published package is one package: `bufferutil@4.2.0` carries the glibc prebuild and the
+musl prebuild in one tarball, and rolldown's wrapper lists both platform packages. Two
+variant jobs each hold half of that, so delivery happens in a separate job that runs
+after every variant of a recipe, collects each variant's build tree, and publishes once
+(D43/A1):
+
+```
+detect → build (pkg@ver [glibc])  ↘
+       → build (pkg@ver [musl])   → publish (pkg@ver)  → one action run, one registry write
+```
+
+* the build job never publishes; it uploads its artifact *and* its tree, cache hit or not
+  (the publish job needs this run's copy);
+* the publish job matches the trees by prefix (`<pkg>-<ver>-riscv64-tree-*`), because the
+  full names carry a build key that includes the image id, which the publish job does not
+  have;
+* before publishing it runs `scripts/assert_variants.py`, which checks that the assembled
+  tree matches what `.stat` declares - one glob per variant, each matching at least one
+  file. A job that arrived with an empty glob is green everywhere else, and the package
+  it would publish is silently missing half its support;
+* the publish-only action skips resolving and pulling images: nothing runs in a container.
+
+A `publish`-mode target (§9.1) is restored and re-packed in the build job and delivered
+from there; it is not built or tested again.
 
 ## 9. Build cache
 
@@ -635,9 +667,10 @@ the publish side has nothing to deliver and builds nothing. `workflow_dispatch` 
 `republish: true` makes *every* recipe a `publish` target - the lever for rolling out a
 delivery fix without touching a recipe.
 
-The action takes `publish_only: true` for those targets: fetch, patch, build and test
-are skipped, and a guard step fails before publishing when `reuse` is not `true`, because
-delivering a tree that was never restored would ship an empty or stale package. The
+The publish job runs the action with `publish_only: true` for those targets: fetch,
+patch, build and test are skipped, and a guard step fails before publishing when `reuse`
+is not `true`, because delivering a tree that was never restored would ship an empty or
+stale package. The
 local runner reproduces both paths:
 
 ```bash

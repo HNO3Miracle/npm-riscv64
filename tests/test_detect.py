@@ -348,6 +348,54 @@ npm_publish:
         self.assertEqual([entry["variant"] for entry in self.payloads()], ["glibc", "musl"])
 
 
+class PublishPayloadTests(unittest.TestCase):
+    """The publish job is one entry per recipe, whatever the ABI count (D43/A1)."""
+
+    def test_one_abi_is_one_publish_entry(self):
+        payload = [
+            {"pkg": "demo", "ver": "1.0.0", "dir": "packages/demo/1.0.0",
+             "slug": "demo/1.0.0/glibc", "variant": "glibc",
+             "recipe_artifact": "demo-1.0.0-riscv64", "toolchain": "native", "mode": "build"}
+        ]
+        entries = dt.recipe_payloads(payload)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["variants"], ["glibc"])
+        self.assertEqual(entries[0]["slug"], "demo/1.0.0")
+        self.assertEqual(entries[0]["recipe_artifact"], "demo-1.0.0-riscv64")
+
+    def test_two_abis_collapse_into_one_publish_entry(self):
+        payload = [
+            {"pkg": "demo", "ver": "1.0.0", "dir": "packages/demo/1.0.0",
+             "slug": f"demo/1.0.0/{variant}", "variant": variant,
+             "recipe_artifact": "demo-1.0.0-riscv64", "toolchain": "native", "mode": "build"}
+            for variant in ("glibc", "musl")
+        ]
+        entries = dt.recipe_payloads(payload)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["variants"], ["glibc", "musl"])
+
+    def test_a_build_anywhere_makes_the_recipe_a_build(self):
+        # If one variant has to be compiled, the tree is compiled - the other variant's
+        # restored tree is merged with it, not published alone.
+        payload = [
+            {"pkg": "demo", "ver": "1.0.0", "dir": "d", "slug": "demo/1.0.0/glibc",
+             "variant": "glibc", "recipe_artifact": "demo-1.0.0-riscv64", "mode": "publish"},
+            {"pkg": "demo", "ver": "1.0.0", "dir": "d", "slug": "demo/1.0.0/musl",
+             "variant": "musl", "recipe_artifact": "demo-1.0.0-riscv64", "mode": "build"},
+        ]
+        self.assertEqual(dt.recipe_payloads(payload)[0]["mode"], "build")
+
+    def test_recipes_stay_separate_and_sorted(self):
+        payload = [
+            {"pkg": "b", "ver": "1.0.0", "dir": "d", "slug": "b/1.0.0/glibc",
+             "variant": "glibc", "recipe_artifact": "b-1.0.0-riscv64", "mode": "build"},
+            {"pkg": "a", "ver": "2.0.0", "dir": "d", "slug": "a/2.0.0/glibc",
+             "variant": "glibc", "recipe_artifact": "a-2.0.0-riscv64", "mode": "build"},
+        ]
+        entries = dt.recipe_payloads(payload)
+        self.assertEqual([entry["pkg"] for entry in entries], ["a", "b"])
+
+
 class BuildInputNarrowingTests(unittest.TestCase):
     """A global input change selects every recipe, then narrows by comparing keys.
 
