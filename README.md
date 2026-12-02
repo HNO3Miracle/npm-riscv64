@@ -49,7 +49,11 @@ packages/<pkg>/<version>/.stat      recipe: source, patches, build/test commands
 * The hardware run is the last question and the least urgent one: it asks whether the
   *published* package installs and works on real silicon, after the fact, and never
   gates a build or a publish. It runs no containers of its own (the runner it uses is
-  already one), and it installs what a user would install - not the build tree.
+  already one), and it installs what a user would install - not the build tree. One
+  runner provides one C library, so a package that ships two ABIs is verified on the
+  ABI that runner can execute and the rest is reported as *not verified*
+  (`physical.variants`, `variants.unverified` in the report) rather than folded into a
+  green light.
 
 ### One recipe through both layers
 
