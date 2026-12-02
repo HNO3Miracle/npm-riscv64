@@ -62,6 +62,13 @@ jobs:
         if: steps.detect.outputs.self_check == 'true'
         run: python3 scripts/render.py --check-all
 
+      # The npm wiring, checked in both directions (D43): a dependency that names a
+      # registry, and a baseline that points at the group, are both failures - the
+      # second one is the one that looks healthy while fetching the wrong tarball.
+      - name: npm wiring check
+        if: steps.detect.outputs.self_check == 'true'
+        run: python3 scripts/check_mirrors.py
+
   build:
     name: build (${{ matrix.target.slug }})
     needs: detect

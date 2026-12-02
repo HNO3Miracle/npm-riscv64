@@ -11,13 +11,20 @@
 # The wrapper tarball is pinned by digest and republished unchanged except for the
 # manifest name, so the JavaScript that ships here is byte-for-byte what upstream
 # published.
+#
+# It is a *baseline* fetch: it comes from the upstream registry the build is wired to
+# (RUYI_NPM_BASELINE, from mirrors.yml), never from the group. In a group this project's
+# own rolldown@1.3.3 would answer instead - a different tarball - and the only thing
+# standing between that and a silently wrong build is the digest below, so the address
+# is not a free choice.
 set -euo pipefail
 
 SRC_DIR="${SRC_DIR:-src}"
 TMP_DIR="${TMP_DIR:-.fetch-tmp}"
 UPSTREAM_REPO="https://github.com/rolldown/rolldown"
 UPSTREAM_REF="v1.3.3"
-GLUE_URL="https://registry.npmjs.org/rolldown/-/rolldown-1.3.3.tgz"
+BASELINE="${RUYI_NPM_BASELINE:?RUYI_NPM_BASELINE is not set; the wrapper is fetched from upstream}"
+GLUE_URL="${BASELINE%/}/rolldown/-/rolldown-1.3.3.tgz"
 GLUE_SHA512="92c07583be1eee1691cb4d8e626e25390025afab0aea1069018e51f980b7d0692fe0bd423b017a33dba60406003f15a91a8c3a56bf885edc838c7f5fabb03e66"
 
 echo "[fetch] route upstream: $UPSTREAM_REPO@$UPSTREAM_REF"

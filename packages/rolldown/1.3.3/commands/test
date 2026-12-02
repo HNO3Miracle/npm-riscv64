@@ -34,6 +34,15 @@ recipe_dir="${RECIPE_DIR:-}"
 [ -n "$recipe_dir" ] || fail "RECIPE_DIR is not set; this step reads its config from the recipe"
 expected_version="$(basename "$recipe_dir")"
 
+# The manifest this step packs has to be the manifest the publish step would write, and
+# that includes where it will be published: a copy of the upstream address here made
+# "npm pack" claim registry.npmjs.org while the publish went to this project's registry
+# (.dsh/plan.md D43-M7). The value is handed in by the workflow, from the recipe's own
+# publish target.
+publish_registry="${RUYI_NPM_PUBLISH:-}"
+[ -n "$publish_registry" ] || fail "RUYI_NPM_PUBLISH is not set; the packed manifest has to name the publish registry"
+libc="${RISCV_LIBC:-glibc}"
+
 echo "== riscv64 binding"
 [ -f "$ARTIFACT" ] || fail "missing $ARTIFACT (the build step places it there)"
 if ! file -b "$ARTIFACT" | grep -q "RISC-V"; then
@@ -62,10 +71,10 @@ cp "$ARTIFACT" "$work/binding/"
 render() {
   sed -e "s|{{name}}|$BINDING_PKG|" \
       -e "s|{{version}}|$version|" \
-      -e "s|{{registry}}|https://registry.npmjs.org/|" \
+      -e "s|{{registry}}|$publish_registry|" \
       -e "s|{{os}}|linux|" \
       -e "s|{{cpu}}|riscv64|" \
-      -e "s|{{libc}}|glibc|" \
+      -e "s|{{libc}}|$libc|" \
       -e "s|{{main}}|$BINDING_NAME|" \
       "$1"
 }
