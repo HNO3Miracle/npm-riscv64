@@ -1,0 +1,46 @@
+# Where the build reads npm packages from, and where it must never read them from.
+#
+# Scope: npm only (.dsh/plan.md D43). Cargo crates, the rustup distribution, apt
+# packages, container base images and git clones keep using their upstreams; they are
+# listed under out_of_scope so that the wiring check knows the difference between
+# "deliberately not wired" and "somebody forgot".
+#
+# Two npm roles, deliberately not one:
+#
+#   dependencies - what `npm install` resolves while a recipe is built or tested.
+#     Everything we have never published under that name, so the group is safe and
+#     keeps the build inside the network.
+#
+#   baseline - the upstream package our published tarball is built *on*
+#     (`.stat` npm_publish[].base.url, the generated npm fetch route, and the glue
+#     tarball rolldown fetches). This one must stay on the public registry: we
+#     publish under upstream's own name and version, so in a group the same
+#     name@version resolves to *our* modified tarball, and the group reports no
+#     dist.integrity at all - a baseline fetched from it would be the wrong tree and
+#     silently unchecked (measured 2026-12-02, see .dsh/change-logs/).
+#
+# The baseline takes no environment override on purpose: pointing it at the group has
+# to be a reviewed configuration change, not a variable somebody exports.
+
+# Ecosystems that are wired today. A future cargo or pypi section is added here and in
+# mirrors.py's SUPPORTED_ECOSYSTEMS; until then a section that is present but unsupported
+# is reported as declared-but-unwired rather than silently ignored.
+ecosystems:
+  npm:
+    dependencies: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+    baseline: https://registry.npmjs.org
+    publish: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local
+    # none (the group is an open repository) | token | basic. token/basic need token_env,
+    # and the credential is read from the environment, never written here.
+    auth: none
+    token_env: ""
+
+# Deliberately outside this plan: these stay on their upstreams.
+out_of_scope:
+  - crates.io
+  - static.crates.io
+  - static.rust-lang.org
+  - sh.rustup.rs
+  - deb.debian.org
+  - github.com
+  - objects.githubusercontent.com
