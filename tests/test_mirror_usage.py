@@ -27,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import check_mirrors as cm  # noqa: E402
+import mirrors as mo  # noqa: E402
 
 PACKAGES = REPO_ROOT / "packages"
 
@@ -139,6 +140,62 @@ class LiteralRegistryTests(unittest.TestCase):
             for host in REGISTRY_HOSTS
             if host in code
         ]
+
+
+class DrillTests(unittest.TestCase):
+    """The rehearsal adds flags and nothing else (.dsh/plan.md D43)."""
+
+    def plan(self, drill: str):
+        import mirror_drill as md
+
+        return md.docker_args(drill, mo.load(REPO_ROOT, environ={}))
+
+    def test_no_drill_adds_nothing(self) -> None:
+        self.assertEqual(self.plan("none"), [])
+
+    def test_the_dependency_drill_blocks_the_baseline_host(self) -> None:
+        args = self.plan("dependencies")
+        self.assertEqual(args, ["--add-host", "registry.npmjs.org:127.0.0.1"])
+
+    def test_the_baseline_drill_blocks_the_dependency_host(self) -> None:
+        args = self.plan("baseline")
+        self.assertEqual(len(args), 2)
+        self.assertEqual(args[0], "--add-host")
+        self.assertTrue(args[1].endswith(":127.0.0.1"))
+        # A block is host-level: the drill takes the dependency registry's host, which is
+        # where an install would connect. Blocking it is the run that has to fail.
+        wiring = mo.load(REPO_ROOT, environ={})
+        self.assertEqual(args[1], f"{mo.host_of(wiring.npm.dependencies)}:127.0.0.1")
+
+    def test_the_hosts_come_from_the_wiring_file(self) -> None:
+        import mirror_drill as md
+        import tempfile
+
+        config = """\
+ecosystems:
+  npm:
+    dependencies: https://deps.example.com/repo/
+    baseline: https://upstream.example.com/npm
+    publish: https://deps.example.com/repo/
+    auth: none
+    token_env: ""
+out_of_scope:
+  - crates.io
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "mirrors.yml").write_text(config, encoding="utf-8")
+            mirror = mo.load(Path(tmp), environ={})
+            self.assertEqual(
+                md.docker_args("dependencies", mirror),
+                ["--add-host", "upstream.example.com:127.0.0.1"],
+            )
+
+    def test_the_action_reads_the_flags_as_an_array(self) -> None:
+        # A string would split badly on a value with a space, so the action serialises one
+        # flag per line and reads it with mapfile in each step.
+        template = (REPO_ROOT / ".github/templates/action.template.yml").read_text(encoding="utf-8")
+        self.assertIn("mapfile -t docker_args", template)
+        self.assertEqual(template.count('${docker_args[@]+"${docker_args[@]}"}'), 4)
 
 
 if __name__ == "__main__":

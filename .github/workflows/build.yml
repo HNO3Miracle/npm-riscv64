@@ -19,6 +19,18 @@ on:
         description: "Publish every recipe from the cached build tree (no rebuild)"
         type: boolean
         default: false
+      # Rehearsals for the npm wiring (D43): each drill blocks one registry host and the
+      # run proves which one the build actually needs. They are two runs on purpose - one
+      # cannot show both that dependencies stay inside the network and that the baseline
+      # must still reach upstream. See docs/recipe-spec.md.
+      mirror_drill:
+        description: "Block one npm registry host to rehearse the wiring"
+        type: choice
+        options:
+          - none
+          - dependencies   # block the baseline host: dependency installs must still work
+          - baseline       # block the dependency host: a fetch must fail loudly
+        default: none
 
 permissions:
   contents: read
@@ -83,6 +95,15 @@ jobs:
         target: ${{ fromJSON(needs.detect.outputs.targets) }}
     steps:
       - uses: actions/checkout@v4
+
+      # The drill only ever adds flags to `docker run`, so a run without a drill behaves
+      # exactly as before. The hosts come from mirrors.yml via this script, never from a
+      # copy of an address in the workflow.
+      - name: Plan the mirror drill
+        if: inputs.mirror_drill != '' && inputs.mirror_drill != 'none'
+        env:
+          MIRROR_DRILL: ${{ inputs.mirror_drill }}
+        run: python3 scripts/mirror_drill.py --drill "$MIRROR_DRILL" >> "$GITHUB_ENV"
 
       - name: Prepare riscv64 emulation
         uses: docker/setup-qemu-action@v3

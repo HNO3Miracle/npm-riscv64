@@ -78,6 +78,15 @@ runs:
         # name@version would be *our* tarball, reported without any dist.integrity, so
         # the checksum check would be skipped instead of failing. Rehearsals block the
         # host per run rather than turning this into a variable.
+        # Extra flags for every container run, authored by scripts/mirror_drill.py for a
+        # rehearsal (D43). One flag per line, because a shell array cannot cross steps and
+        # word-splitting a string would quietly break on a value with a space.
+        drill_args="$GITHUB_WORKSPACE/.container-home/docker-args"
+        : > "$drill_args"
+        if [ -n "${RISCV_DOCKER_ARGS:-}" ]; then
+          for arg in ${RISCV_DOCKER_ARGS}; do printf '%s\n' "$arg" >> "$drill_args"; done
+          echo "extra docker args: ${RISCV_DOCKER_ARGS} (mirror drill)"
+        fi
         npmrc="$GITHUB_WORKSPACE/.container-home/.npmrc"
         printf '%s\n' 'registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group' > "$npmrc"
         echo "npm dependencies: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group (baseline: https://registry.npmjs.org)"
@@ -97,6 +106,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
         image="${RISCV_IMAGE:-npm-riscv64/toolchain:cross}"
         docker run --rm --platform linux/amd64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
@@ -107,6 +119,7 @@ runs:
           -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR=src -e TMP_DIR=.fetch-tmp \
+          ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/.rendered/action/steps/fetch.sh"
 
     # 3/5 - build
@@ -115,6 +128,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
         image="${RISCV_IMAGE:-npm-riscv64/toolchain:cross}"
         docker run --rm --platform linux/amd64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
@@ -126,6 +142,7 @@ runs:
           -v "$GITHUB_WORKSPACE:/w" -w "/w/src/" \
           -e SRC_DIR=src \
           -e RISCV_TARGET=riscv64gc-unknown-linux-gnu \
+          ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/.rendered/action/steps/build.sh"
 
     # 4/5 - test: runs on the target CPU even for a cross recipe, and also asserts
@@ -144,6 +161,9 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
         image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}}"
         docker run --rm --platform linux/riscv64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
@@ -155,6 +175,7 @@ runs:
           -e RUYI_NPM_PUBLISH=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/ \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/src/" \
           -e SRC_DIR=src -e RECIPE_DIR="/w/packages/rolldown/1.3.3" \
+          ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/.rendered/action/steps/test.sh"
 
     # 5/5 - publish: runs on the host, no emulation needed to move files and
