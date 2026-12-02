@@ -175,6 +175,61 @@ class PhysicalTemplateTests(unittest.TestCase):
         # The generated step's machinery must be gone, not merely preceded.
         self.assertNotIn("PHYSICAL_EXPECTED_INTEGRITY", rendered)
 
+    def test_the_hardware_run_is_told_which_abis_it_may_verify(self):
+        # One runner is one runtime. A recipe that ships two prebuilds and scopes the
+        # hardware run to one has to say so, or the report becomes one green light
+        # standing in for two ABIs (D43, stage 6).
+        # The two-variant recipe is written in one pass: the artifacts shape has to
+        # switch together with the declaration, or the recipe is invalid.
+        stat = self.tmp / "packages" / "demo" / "1.0.0" / rl.STAT_FILE
+        stat.write_text(
+            textwrap.dedent(
+                """\
+                upstream:
+                  repo: https://github.com/example/demo
+                  ref: v1.0.0
+
+                variants: [glibc, musl]
+                artifacts:
+                  glibc: build/Release/*.glibc.node
+                  musl: build/Release/*.musl.node
+
+                npm_publish:
+                  - role: main
+                    name: "@demo/demo"
+                    version: 1.0.0
+                    dir: .
+                    generate_manifest: true
+
+                physical:
+                  registry: https://registry.example.test/
+                  auth: none
+                  source: registry
+                  variants: [glibc]
+                """
+            ),
+            encoding="utf-8",
+        )
+        outputs = render_physical(self.tmp)
+        action = read(outputs["action.yml"])
+        self.assertIn('PHYSICAL_VARIANTS: "glibc"', action)
+        self.assertIn('PHYSICAL_UNVERIFIED_VARIANTS: "musl"', action)
+        wrapper = read(outputs["steps/physical.sh"])
+        self.assertIn('PHYSICAL_VARIANTS="${PHYSICAL_VARIANTS:-glibc}"', wrapper)
+        self.assertIn('PHYSICAL_UNVERIFIED_VARIANTS="${PHYSICAL_UNVERIFIED_VARIANTS:-musl}"', wrapper)
+        # The gate compares the host's libc with what the recipe asked for, and calls it
+        # an environment problem - not a broken artifact.
+        self.assertIn('physical_fact libc "$host_libc"', wrapper)
+        self.assertIn("One runner cannot execute another ABI's binary", wrapper)
+        # And the report keeps the distinction.
+        self.assertIn("variants: {", wrapper)
+        self.assertIn("unverified:", wrapper)
+
+    def test_a_single_abi_recipe_promises_no_unverified_variant(self):
+        outputs = render_physical(self.tmp)
+        wrapper = read(outputs["steps/physical.sh"])
+        self.assertIn('PHYSICAL_UNVERIFIED_VARIANTS="${PHYSICAL_UNVERIFIED_VARIANTS:-}"', wrapper)
+
     def test_the_docker_less_contract_is_stated_where_it_is_written(self):
         # The runner is a container and docker-in-docker is unproven on it, so no step
         # may grow a `docker run` through a later edit: the rendered steps are checked,
@@ -763,6 +818,42 @@ class PlanHelperTests(unittest.TestCase):
         self.assertIn("`demo@1.0.0`", result.stdout)
         self.assertIn("execute", result.stdout)
         self.assertIn("load: illegal instruction", result.stdout)
+
+    def test_the_summary_says_which_abi_was_not_verified(self):
+        # A two-ABI package verified on a one-libc runner is *partially* verified, and
+        # the summary has to say the word - a bare "ok" row would read as "both ABIs
+        # ran here" (D43, stage 6).
+        self.write_report(
+            {
+                "pkg": "bufferutil",
+                "ver": "4.2.0",
+                "verdict": "ok",
+                "variants": {"verified": ["glibc"], "unverified": ["musl"]},
+                "host": {"uname_m": "riscv64", "libc": "glibc"},
+            },
+            name="physical-report-bufferutil.json",
+        )
+        result = self.run_helper("--summary", str(self.reports))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("glibc (not musl)", result.stdout)
+        self.assertIn("Partially verified", result.stdout)
+        self.assertIn("verified glibc, not verified musl", result.stdout)
+
+    def test_a_fully_verified_package_gets_no_partial_note(self):
+        self.write_report(
+            {
+                "pkg": "demo",
+                "ver": "1.0.0",
+                "verdict": "ok",
+                "variants": {"verified": ["glibc"], "unverified": []},
+                "host": {"uname_m": "riscv64"},
+            },
+            name="physical-report-demo.json",
+        )
+        result = self.run_helper("--summary", str(self.reports))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Partially verified", result.stdout)
+        self.assertNotIn("(not ", result.stdout)
 
     def test_a_failure_makes_the_verdict_step_fail(self):
         self.write_report({"pkg": "demo", "ver": "1.0.0", "verdict": "ok"}, name="a.json")

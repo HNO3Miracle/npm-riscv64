@@ -111,3 +111,34 @@ if [ -z "$binding" ]; then
   exit 14
 fi
 physical_elf "$binding" || exit 14
+
+# Only one ABI can be *executed* here - this machine provides one C library, and the
+# wrapper reports the other as not verified. The other platform package is still
+# installed (both are optional dependencies and npm installs the one whose libc
+# matches, so it usually is *not*), and what can be checked without executing it is
+# presence and architecture. A package that shipped one binding while the wrapper
+# promises two must not pass this run unnoticed.
+executed_abi="$(basename "$binding")"
+case "$executed_abi" in
+  *-gnu.node) executed_abi="gnu" ;;
+  *-musl.node) executed_abi="musl" ;;
+esac
+for abi in gnu musl; do
+  companion="$consumer/node_modules/@rolldown/binding-linux-riscv64-$abi/rolldown-binding.linux-riscv64-$abi.node"
+  [ -f "$companion" ] || {
+    # Not installed is the normal case for the other ABI: npm skipped it because this
+    # host does not match its libc. Recorded, so the report does not read as a check
+    # that ran.
+    physical_check "companion-$abi" unknown "not installed here (optional dependency for the other libc)"
+    continue
+  }
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    physical_fact "not_executed_$abi" "$companion"
+    echo "[verify] $abi binding present; execution is out of scope on this runner"
+  fi
+done

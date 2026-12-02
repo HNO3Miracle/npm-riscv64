@@ -93,8 +93,8 @@ function summary(dir) {
     return;
   }
   console.log("");
-  console.log("| package | verdict | installed | binding | hardware |");
-  console.log("| --- | --- | --- | --- | --- |");
+  console.log("| package | verdict | installed | abis | binding | hardware |");
+  console.log("| --- | --- | --- | --- | --- | --- |");
   for (const doc of reports) {
     const host = doc.host || {};
     // The ISA string is hundreds of characters of extensions: it belongs in the JSON,
@@ -107,8 +107,14 @@ function summary(dir) {
       : "no digest";
     const verdict = doc.verdict || "?";
     const marker = verdict === "ok" ? "ok" : "**" + verdict + "**";
+    // Which ABIs this run could and could not execute. A package that carries two and
+    // is verified on one is not "verified" without that word (D43, stage 6).
+    const variants = doc.variants || {};
+    const verified = (variants.verified || []).join("+") || "-";
+    const unverified = (variants.unverified || []).join("+");
+    const abis = unverified ? verified + " (not " + unverified + ")" : verified;
     console.log(
-      "| `" + doc.pkg + "@" + doc.ver + "` | " + marker + " | " + installed + " | " +
+      "| `" + doc.pkg + "@" + doc.ver + "` | " + marker + " | " + installed + " | " + abis + " | " +
         (doc.binding ? "`" + shortPath(doc.binding) + "`" : "-") + " | " + (hardware || "-") + " |"
     );
   }
@@ -127,6 +133,22 @@ function summary(dir) {
   // Two different weakenings, reported apart: one is about a tool the machine lacks, the
   // other about evidence this run was not given. Lumping them ("file missing or no digest
   // to compare") made a report that matched every digest look like it had none.
+  const partialAbis = reports.filter(
+    (doc) => ((doc.variants || {}).unverified || []).length > 0
+  );
+  if (partialAbis.length) {
+    console.log("");
+    console.log(
+      "Partially verified (one runner is one runtime; the package ships the other ABI too):"
+    );
+    for (const doc of partialAbis) {
+      console.log(
+        "- `" + doc.pkg + "@" + doc.ver + "`: verified " +
+          (doc.variants.verified || []).join("+") + ", not verified " +
+          (doc.variants.unverified || []).join("+")
+      );
+    }
+  }
   const headerOnly = reports.filter((doc) => (doc.elf_check || "").includes("degraded"));
   if (headerOnly.length) {
     console.log("");

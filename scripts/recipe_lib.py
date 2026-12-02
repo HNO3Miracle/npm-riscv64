@@ -524,6 +524,26 @@ def _validate_artifacts(stat: dict, artifacts) -> list[str]:
     return problems
 
 
+def physical_variants_of(stat: dict, variants: list[str] | None = None) -> list[str]:
+    """The ABIs a hardware run can verify: ``physical.variants``, or all of them.
+
+    One hardware runner is one runtime - a glibc box cannot execute a musl binary - so a
+    recipe whose package carries two prebuilds can only *verify* the one its runner
+    provides. What it can still assert about the other ABI's file is presence and
+    architecture (the recipe's own verify step does that); execution is out of scope, and
+    saying so is the point of this list (D43, stage 6).
+    """
+    declared = variants if variants is not None else variants_of(stat)
+    physical = stat.get("physical")
+    if not isinstance(physical, dict):
+        return list(declared)
+    scoped = physical.get("variants")
+    if not isinstance(scoped, list) or not scoped:
+        return list(declared)
+    wanted = {str(item).strip().lower() for item in scoped}
+    return [variant for variant in declared if variant in wanted]
+
+
 def _names_abi(path: str, variant: str) -> bool:
     """Whether a path or glob carries an ABI tag for ``variant``.
 

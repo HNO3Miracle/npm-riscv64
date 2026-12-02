@@ -18,6 +18,9 @@ node-gyp rebuild
 # load a glibc binary and fail at load time (D43/V4).
 libc="${RISCV_LIBC:-glibc}"
 case "$libc" in
+  # The markers are prefixes of nothing they could also match: glibc's loader path
+  # contains "libc.so.6", musl's "libc.musl". A looser marker would accept both and
+  # defeat the check (that is how a glibc binary ends up under a musl name).
   glibc) loader_marker="libc.so.6" ;;
   musl) loader_marker="libc.musl" ;;
   *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;

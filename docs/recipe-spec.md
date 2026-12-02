@@ -84,6 +84,17 @@ variants: [glibc]        # glibc | musl
 # `prebuilds/linux-riscv64-musl/` directory is ignored by node-gyp-build (measured).
 artifacts:
   path: prebuilds/linux-riscv64/*.node
+# ...and the two-ABI form, which is what all three recipes here use. The globs must
+# tell the ABIs apart, or a variant job would claim the other one's artifact:
+#   variants: [glibc, musl]
+#   artifacts:
+#     glibc: prebuilds/linux-riscv64/*.glibc.node
+#     musl: prebuilds/linux-riscv64/*.musl.node
+#
+# rolldown publishes two platform packages instead, so each ABI has its own directory
+# (`out/binding-glibc`, `out/binding-musl`) - a publish packs its directory wholesale,
+# and after the publish job merges both trees a shared directory would ship both
+# binaries inside both packages.
 
 npm_publish:
   - role: main           # main | binary | binding
@@ -846,6 +857,8 @@ thing that makes the run green. The contract it gets from the wrapper:
 | `PHYSICAL_SOURCE` | `registry` or `tarball` |
 | `PHYSICAL_TARBALL` | the fallback tarball, when one was used |
 | `PHYSICAL_EXPECTED_INTEGRITY` | the digest the pipeline published |
+| `PHYSICAL_VARIANTS` | the ABIs this recipe asks a hardware run to verify (`physical.variants`, default: all declared) |
+| `PHYSICAL_UNVERIFIED_VARIANTS` | the declared ABIs that this run will **not** verify, because no runner for their C library is involved |
 
 and the collectors it writes with, which are exported functions:
 
@@ -856,6 +869,24 @@ and the collectors it writes with, which are exported functions:
   precisely; when `file` is not installed the ELF header is read instead (`e_machine
   243`) and the report carries `elf_check: elf-header(degraded)` plus a note, because
   a weaker check must not look like the same check.
+
+### 12.3b One runner, one runtime
+
+A hardware runner provides exactly one C library, so it can execute the ABI whose libc
+it has and no other. With `variants: [glibc, musl]` in one package, a glibc box verifies
+the glibc half; the musl half is **not verified there**, and the run says so:
+
+* the wrapper reads the host's libc (`/lib/ld-musl-riscv64.so.1` presence) and fails as
+  **`environment`** (10) when `physical.variants` asks for an ABI this machine cannot
+  run. That is the runner's problem, not the artifact's, and the exit code says so;
+* the report carries `variants.verified` and `variants.unverified`, and the log line
+  reads `verdict=ok … for glibc (not verified: musl)`;
+* what a run **can** assert about the other ABI without executing it - the file is
+  present in the installed package and is a RISC-V object - belongs in
+  `commands/verify` (`physical_elf`), and all three recipes here do exactly that.
+
+Adding a musl hardware runner later is then a one-line change
+(`physical.variants: [glibc, musl]`), not a redesign.
 
 Exit codes are verdicts, and the report keeps them apart because they are different
 news for different people:

@@ -270,6 +270,45 @@ class ExpansionTests(unittest.TestCase):
         variants = rl.variants_of(stat)
         self.assertEqual(variants, ["glibc", "musl"])
 
+    # ----------------------------------------------------------------------
+    # the hardware side: one runner, one runtime
+    # ----------------------------------------------------------------------
+
+    def test_physical_variants_default_to_every_declared_abi(self):
+        stat = {"variants": ["glibc", "musl"], "physical": {"registry": "https://r/"}}
+        self.assertEqual(rl.physical_variants_of(stat), ["glibc", "musl"])
+
+    def test_physical_variants_can_be_scoped_to_one_abi(self):
+        stat = {
+            "variants": ["glibc", "musl"],
+            "physical": {"registry": "https://r/", "variants": ["glibc"]},
+        }
+        self.assertEqual(rl.physical_variants_of(stat), ["glibc"])
+
+    def test_without_a_physical_section_the_recipe_has_no_scope(self):
+        # No physical section means no hardware run at all, so the list is what the
+        # recipe declares; validate_physical requires a registry when it exists.
+        self.assertEqual(rl.physical_variants_of({"variants": ["musl"]}), ["musl"])
+
+    def test_the_scope_keeps_the_declared_order(self):
+        stat = {
+            "variants": ["musl", "glibc"],
+            "physical": {"registry": "https://r/", "variants": ["musl", "glibc"]},
+        }
+        self.assertEqual(rl.physical_variants_of(stat), ["glibc", "musl"])
+
+    def test_the_real_recipes_verify_glibc_and_say_musl_is_not_verified(self):
+        packages = Path(__file__).resolve().parent.parent / "packages"
+        for target in rl.variant_targets(packages):
+            stat = rl.load_stat(target)
+            physical = rl.physical_variants_of(stat)
+            self.assertTrue(physical, target.ident)
+            # Their hardware runner is a glibc box: claiming musl there would be a
+            # green light nobody earned.
+            self.assertEqual(
+                physical, ["glibc"], f"{target.ident} must not claim a musl hardware run"
+            )
+
     def test_the_real_recipes_expand_to_their_declared_abis(self):
         # The real recipes are the load-bearing check: whatever they declare is what the
         # matrix will run, so a recipe that gained musl without a musl glob (or the

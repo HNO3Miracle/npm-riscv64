@@ -58,12 +58,25 @@ if [ -z "$links" ]; then
   exit 1
 fi
 printf '%s\n' "$links"
-case "$abi" in
-  gnu) printf '%s' "$links" | grep -q "libc.so.6" \
-         || { echo "ERROR: $BINDING_NAME does not link against glibc" >&2; exit 1; } ;;
-  musl) printf '%s' "$links" | grep -q "libc.so" \
-         || { echo "ERROR: $BINDING_NAME does not link against musl" >&2; exit 1; } ;;
-esac
+# The spellings differ, and a prefix match would not: glibc's C library is "libc.so.6"
+# and musl's is "libc.so", so `grep libc.so` accepts both - which is exactly how a
+# glibc binary gets published under a musl name (the stage-5 pilot did it).
+if printf '%s\n' "$links" | grep -qx "libc.so.6"; then
+  actual="glibc"
+elif printf '%s\n' "$links" | grep -qx "libc.so"; then
+  actual="musl"
+else
+  echo "ERROR: $BINDING_NAME links against no C library we recognise (${abi} expected):" >&2
+  printf '%s\n' "$links" >&2
+  exit 1
+fi
+if [ "$actual" != "$libc" ]; then
+  echo "ERROR: $BINDING_NAME is linked against $actual, but this job builds $libc" >&2
+  printf '%s\n' "$links" >&2
+  echo "  the toolchain and the target have to agree: RISCV_TARGET is" >&2
+  echo "  $TARGET, and the cross linker for that target has to be the $libc one" >&2
+  exit 1
+fi
 
 # The directory becomes a package with exactly one binary in it; a stray file there
 # would be published alongside it.

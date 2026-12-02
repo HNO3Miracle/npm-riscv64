@@ -1189,6 +1189,32 @@ rolldown 只需要交叉 gcc 做链接，不涉及该限制。
   渲染注入（`.npmrc` + 变量）、rolldown 基线与发布分离（`GLUE_URL` 走 baseline、
   `{{registry}}` 填 `RUYI_NPM_PUBLISH`）、`build.yml` 的两道自查、`docs/recipe-spec.md` §13、README 一节；
   测试 404 条（新增 56 条）。
-* **尚未落地**：阶段 2（`arch` 数组）、阶段 3（变体基础设施）、阶段 4（musl 镜像）、阶段 5（三试点）、
-  阶段 6（真机按 ABI 派发，需 musl runner）；以及需要用户执行的部分：推送、跑两段演练、
-  确认 Nexus 的 group 已代理全部依赖、首次 musl 发布验收。
+* **已实现（阶段 2–6，2026-12-02）**：
+  * 阶段 2：`arch` 数组落地（固定 glibc→musl 顺序、单 ABI 也成数组）、`npm.md` 的 `base`/`patch`
+    改为 `[filename](URL)`，表格按**渲染后文本**补宽（`[filename](URL)` 比可见文本长，按标签宽度补会留下歪掉的
+    分隔线）。JSON 仍保留裸 URL。
+  * 阶段 3：`variants` 数据模型 + 8 条校验、矩阵按变体展开、`build_key --variant`、测试镜像按 ABI 绑定
+    **且宿主侧断言**（问镜像"你提供哪个 libc"，不是本任务的变体就 `exit 1`）、rolldown 去掉 `-gnu` 硬编码；
+    **发布聚合**：build 任务只 build/test/上传 tree，新增每个配方一个 publish 任务（`needs` 全部变体）——
+    一个已发布的包就是"一个包"，两半必须在同一棵树上才成得成；聚合后用
+    `scripts/assert_variants.py` 断言"每个声明变体的 glob 至少命中一个文件、且没有未声明的变体"
+    （空 glob 在别处全是绿的）。
+  * 阶段 4：`docker/riscv64-musl.Dockerfile`（Alpine，构建期自证 loader + 小 C 程序链到 musl）、
+    `MUSL_CROSS=1` 的 cross 镜像（musl.cc 工具链 + `riscv64gc-unknown-linux-musl`）、`toolchain-image.yml`
+    两个新 tag；本地实建两者并对真镜像验证过宿主断言。
+  * 阶段 5：三配方全部双 ABI。bufferutil / utf-8-validate 用**文件名标签**（`*.glibc.node` / `*.musl.node`），
+    rolldown 用**两个平台包**（`-gnu` / `-musl`）且**每 ABI 一个 binding 目录**（publish 按目录整打，
+    合并树里同目录会两个二进制互相串包）；每个 build/test 都断言"文件名的 ABI 与它真实链接的 C 库一致"。
+    L1 实测（qemu）：bufferutil、utf-8-validate 在 musl 镜像里建并跑通上游套件，`node-gyp-build` 解析到
+    `*.musl.node`；glibc 路径仍解析 `*.glibc.node`。rolldown musl 首跑就抓到两个真 bug：
+    `riscv.triple` 仍写死 gnu（cargo 因此编出 glibc 二进制）、以及 musl 检查用 `grep libc.so` 会和
+    glibc 的 `libc.so.6` 前缀撞车 —— 两处都已修。
+  * 阶段 6：`physical.variants`（三配方均 `[glibc]`）；真机侧读宿主 libc，与声明的集合不符按
+    **environment** 失败（这是机器问题不是产物问题）；报告新增 `host.libc` 与
+    `variants.{verified,unverified}`，摘要表写出"glibc (not musl)"并单列 "Partially verified"；
+    `commands/verify` 对另一 ABI 仍做**在场 + RISC-V 对象**检查（能查的照查，不能执行的写明不越界）。
+* **尚未落地 / 需用户处理**：推送与跑两段演练；`build toolchain images` 跑一次推四个 tag；
+  **Nexus group 里 hosted 的 `yargs@17.7.3` 是坏包**（缺 `build/index.cjs`、无 integrity → 校验静默跳过），
+  会让装 mocha 的测试步骤失败，需仓库方删掉/换成上游字节（详见
+  `.dsh/change-logs/组仓库依赖与多C库-2026-12-02.md` §7）；musl 真机 runner（有了只需把
+  `physical.variants` 改成 `[glibc, musl]`）；首次 musl 发布验收。

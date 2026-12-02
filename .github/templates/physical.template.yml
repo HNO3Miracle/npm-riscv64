@@ -20,6 +20,11 @@ description: "Generated from {{recipe.dir}} by scripts/render.py - do not edit b
 #     shipped work on hardware - and it answers it after the fact, so a hardware
 #     queue can never hold up a delivery.
 #
+#   * one runtime, stated. A glibc runner cannot execute a musl binary, so the run
+#     verifies the ABI whose libc it provides and reports the other as not verified
+#     (D43, stage 6). The package still ships both, and the recipe's own verify step
+#     checks the other file is there and is a RISC-V object.
+#
 # The steps come from the recipe (commands/verify) and from the renderer
 # (steps/install.sh, steps/physical.sh); this template only wires inputs to them.
 
@@ -61,6 +66,11 @@ runs:
         PHYSICAL_TARBALL: ${{ inputs.tarball }}
         PHYSICAL_REGISTRY: ${{ inputs.registry }}
         PHYSICAL_REPORT: ${{ inputs.report }}
+        # The ABIs this recipe asks a hardware run to verify, and the ones it does not.
+        # A two-ABI package needs both to be stated: one runner is one runtime, so
+        # "verified" and "not verified" must be separate words in the report.
+        PHYSICAL_VARIANTS: "{{target.physical_variants}}"
+        PHYSICAL_UNVERIFIED_VARIANTS: "{{target.physical_unverified}}"
       run: |
         set -euo pipefail
         # The wrapper owns the isolated workspace, the environment gates, the hardware

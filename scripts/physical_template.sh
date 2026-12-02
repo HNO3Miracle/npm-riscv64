@@ -30,6 +30,12 @@ export PHYSICAL_SOURCE="${PHYSICAL_SOURCE:-@@SOURCE@@}"
 export PHYSICAL_EXPECTED_INTEGRITY="${PHYSICAL_EXPECTED_INTEGRITY:-}"
 export PHYSICAL_TARBALL="${PHYSICAL_TARBALL:-}"
 
+# Which ABIs this recipe asks a hardware run to verify, and which it leaves unverified
+# (D43, stage 6). Both are rendered from .stat, so a recipe that ships two prebuilds and
+# scopes verification to one is explicit rather than ambiguous.
+export PHYSICAL_VARIANTS="${PHYSICAL_VARIANTS:-@@PHYSICAL_VARIANTS@@}"
+export PHYSICAL_UNVERIFIED_VARIANTS="${PHYSICAL_UNVERIFIED_VARIANTS:-@@PHYSICAL_UNVERIFIED@@}"
+
 MIN_FREE_MB="${PHYSICAL_MIN_FREE_MB:-5000}"
 STARTED_AT="$(date +%s)"
 
@@ -217,11 +223,16 @@ finish() { # exit code (default 0)
          elf_check: facts.elf_check || "",
          host: {
            uname_m: facts.uname_m || "",
+           libc: facts.libc || "",
            model: facts.model || "",
            isa: facts.isa || "",
            glibc: facts.glibc || "",
            node: facts.node || "",
            npm: facts.npm || "",
+         },
+         variants: {
+           verified: (env.PHYSICAL_VARIANTS || "").split(" ").filter(Boolean),
+           unverified: (env.PHYSICAL_UNVERIFIED_VARIANTS || "").split(" ").filter(Boolean),
          },
          checks,
          duration_s: Number(env.PHYSICAL_ELAPSED),
@@ -234,7 +245,9 @@ finish() { # exit code (default 0)
     code=1
   fi
   # A human-readable line for the log and the step summary.
-  if [ "$verdict" = "ok" ]; then
+  if [ -n "${PHYSICAL_UNVERIFIED_VARIANTS:-}" ] && [ "$verdict" = "ok" ]; then
+    log "verdict=ok $IDENT for ${PHYSICAL_VARIANTS:-} (not verified: ${PHYSICAL_UNVERIFIED_VARIANTS})"
+  elif [ "$verdict" = "ok" ]; then
     log "verdict=ok $IDENT"
   else
     log "verdict=$verdict $IDENT (see $REPORT)"
@@ -251,6 +264,28 @@ environment_gate() {
     else
       fail_env "this runner is '$arch', not riscv64: the workflow asks for the label set [self-hosted, linux, riscv64]"
     fi
+  fi
+
+  # One runner is one runtime: it can execute the ABI whose libc it provides, and no
+  # other. Which ABI that is comes from the host, not from the recipe - and a recipe
+  # that asks for an ABI this runner cannot run is an environment problem, reported as
+  # such, not a broken artifact.
+  local host_libc="glibc"
+  if [ -e /lib/ld-musl-riscv64.so.1 ] || [ -e /lib/ld-musl-"$arch".so.1 ]; then
+    host_libc="musl"
+  fi
+  physical_fact libc "$host_libc"
+  local wanted="${PHYSICAL_VARIANTS:-}"
+  if [ -n "$wanted" ]; then
+    case " $wanted " in
+      *" $host_libc "*) ;;
+      *) fail_env "this runner provides $host_libc, but the recipe asks a hardware run to verify:" \
+           "'$wanted'. One runner cannot execute another ABI's binary - use a runner for that" \
+           "libc, or scope physical.variants to what this machine can actually run" ;;
+    esac
+  fi
+  if [ -n "${PHYSICAL_UNVERIFIED_VARIANTS:-}" ]; then
+    log "not verified here: ${PHYSICAL_UNVERIFIED_VARIANTS} (this runner is $host_libc)"
   fi
 
   local node_version

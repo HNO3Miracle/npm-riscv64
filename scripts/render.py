@@ -72,6 +72,10 @@ SRC_DIR = "src"
 #: The Rust target triple a cross recipe builds for. Cargo spells the linker /
 #: compiler environment variables after it, and Cargo.toml-level tooling expects
 #: the same spelling.
+#: Rust target triple per ABI. The gnu one is what every cross recipe built before
+#: variants existed; musl is a different target, not a flag on the same one - a build
+#: for `...-musl` linked by the glibc cross compiler is a glibc binary under a musl
+#: name, which is what the stage-5 pilot caught.
 RISCV_TARGET_TRIPLE = "riscv64gc-unknown-linux-gnu"
 
 #: Image per (toolchain, ABI). The native glibc image is also the runtime every test
@@ -662,6 +666,15 @@ def generate_physical(target: rl.Target, variables: dict) -> str:
     template = template.replace("@@SLUG@@", target.slug_pkg)
     template = template.replace("@@REGISTRY@@", registry)
     template = template.replace("@@SOURCE@@", source)
+    # Rendered here rather than exported by the workflow: a hardware run cannot check
+    # something the recipe does not declare, and the action's input surface stays what
+    # the workflow already controls (D43, stage 6).
+    template = template.replace(
+        "@@PHYSICAL_VARIANTS@@", str(variables.get("target.physical_variants") or "")
+    )
+    template = template.replace(
+        "@@PHYSICAL_UNVERIFIED@@", str(variables.get("target.physical_unverified") or "")
+    )
     return template
 
 
@@ -751,6 +764,12 @@ def build_variables(
     # asserted once more on the host (see the template's libc check).
     test_image = IMAGES[("native", variant)]
 
+    # A hardware run verifies as many ABIs as the recipe scopes it to, and the rest is
+    # reported as not verified rather than counted as a pass (D43, stage 6).
+    declared_variants = rl.variants_of(stat)
+    physical_variants = rl.physical_variants_of(stat)
+    unverified_variants = [item for item in declared_variants if item not in physical_variants]
+
     main_name = rl.main_publish_name(stat, target.pkg)
     variables.update(
         {
@@ -773,12 +792,19 @@ def build_variables(
             "build.dockerfile": build_dockerfile,
             "test.platform": "linux/riscv64",
             "test.image": test_image,
-            "riscv.triple": RISCV_TARGET_TRIPLE,
+            "riscv.triple": RISCV_TARGET_TRIPLES[variant],
             # Which ABI this job builds. Snippets read the environment variables rather
             # than this placeholder; it is here so the template can name the image, the
             # assertion and the logs after it.
             "target.variant": variant,
             "target.libc": variant,
+            # Which ABIs a *hardware* run may verify (D43, stage 6). A recipe that
+            # builds two ABIs but scopes verification to one says so here, and the
+            # action reports the other as not verified instead of implying a pass.
+            "target.physical_variants": " ".join(physical_variants),
+            "target.physical_unverified": " ".join(unverified_variants),
+            "target.physical_libc": physical_variants[0],
+            "has.unverified_variants": bool(unverified_variants),
         }
     )
 

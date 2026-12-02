@@ -75,6 +75,12 @@ physical:
   registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
   auth: none
   source: registry
+  # Which ABIs a hardware run can verify. The runner is a glibc riscv64 machine, so it
+  # cannot execute the musl build; what it still checks is that the musl file is present
+  # in the installed package and is a RISC-V object (commands/verify does that). Saying
+  # "glibc" here makes the report say the rest was not verified, instead of one green
+  # light standing in for two ABIs (D43, stage 6).
+  variants: [glibc]
 
 # The upstream increment: what a PR adding riscv64 to upstream would change. It is
 # never applied here (patches/ is for build-time patches, upstream/ is not), and

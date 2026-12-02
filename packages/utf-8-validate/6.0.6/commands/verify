@@ -92,3 +92,24 @@ if [ -z "$binding" ]; then
   exit 14
 fi
 physical_elf "$binding" || exit 14
+
+# Only one ABI can be *executed* here - this machine provides one C library, and the
+# wrapper reports the other as not verified. What the other ABI's file still has to
+# satisfy is presence and architecture: a package that shipped one prebuild while
+# promising two must not pass this run unnoticed.
+executed_abi="$(basename "$binding")"
+executed_abi="${executed_abi##*.}"
+executed_abi="${executed_abi%%.*}"
+for abi in glibc musl; do
+  companion="$pkg_dir/prebuilds/linux-riscv64/$pkg.$abi.node"
+  [ -f "$companion" ] || continue
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    physical_fact "not_executed_$abi" "$companion"
+    echo "[verify] $abi prebuild present; execution is out of scope on this runner"
+  fi
+done
