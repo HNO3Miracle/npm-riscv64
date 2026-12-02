@@ -866,3 +866,114 @@ node >= 20 availability, `file` and `flock` presence, the cpu model and ISA stri
 and whether that box can reach the registry. `PHYSICAL_ALLOW_FOREIGN_ARCH=true` is
 the only way to run the wrapper outside a riscv64 environment; it exists so the
 rehearsal is possible, and a workflow never sets it.
+
+## 13. npm registry wiring
+
+A build touches npm for two different reasons, and they must not share an address
+(`.dsh/plan.md` D43). `mirrors.yml` at the repository root says where each one points;
+everything else - the templates, the recipes, the generated snippets - reads it from
+there.
+
+| Role | What it is | Where the value comes from |
+| --- | --- | --- |
+| **dependencies** | anything `npm install` resolves while fetching, building or testing | the generated `.npmrc` and the `RUYI_NPM_*` variables on every `docker run` |
+| **baseline** | upstream's own published release our tarball is built on (`.stat base.url`, the generated `npm` route, rolldown's wrapper tarball) | `RUYI_NPM_BASELINE`, from `mirrors.yml`; never overridable by an environment variable |
+| **publish** | where these packages are published | `.stat npm_publish[].registry`, which `check_mirrors.py` requires to equal `mirrors.yml` |
+
+### 13.1 Why the baseline is not the group
+
+This project publishes under upstream's own name and version (`bufferutil@4.2.0` is
+upstream's `bufferutil@4.2.0` plus a riscv64 prebuild). A group repository aggregates
+upstream *and* our repository, so in a group that name@version resolves to **our**
+modified tarball - 174kB against upstream's 166kB for bufferutil, measured - and the
+group answers `dist.integrity` with nothing at all. The generated npm route checks the
+integrity the registry reports, so it would not fail: it would skip the check and
+extract the wrong tree (measured 2026-11-25 and 2026-12-02; see
+`.dsh/change-logs/组仓库依赖与多C库-2026-12-02.md`).
+
+The escape hatch is one variable, for dependencies only:
+`RUYI_MIRROR_NPM=https://registry.npmjs.org python3 scripts/render.py …`. It exists so a
+rehearsal or a broken mirror can be worked around **visibly**; there is no automatic
+fallback, because a fallback turns "the mirror is down" into "this build quietly used
+the public registry".
+
+### 13.2 What the rendered action carries
+
+The `prepare toolchain` step writes `$GITHUB_WORKSPACE/.container-home/.npmrc` with the
+dependency registry, and every container run gets:
+
+| Variable | Value |
+| --- | --- |
+| `npm_config_registry` | the dependency registry (npm's own knob, so tools that read no file still follow) |
+| `npm_config_userconfig` | `/w/.container-home/.npmrc` (the file above, in the container) |
+| `RUYI_NPM_DEPENDENCIES` | the dependency registry |
+| `RUYI_NPM_BASELINE` | the baseline registry |
+| `RUYI_NPM_PUBLISH` | the publish registry - **test step only** |
+
+`RUYI_NPM_PUBLISH` is deliberately absent from fetch, patch and build: where a package
+is published cannot change the artifact, and the cache key hashes those three steps'
+command text (`§9`). The test step has it because a recipe may render the manifest it
+asserts on, and that manifest has to name the same registry the publish step will write.
+
+When `mirrors.yml` declares `auth:` `token` or `basic` for the dependency registry, the
+prepare step appends `<dart>:_authToken=${VAR}` (or `:_auth`) to the same `.npmrc`, with
+npm expanding the variable itself - the shape `scripts/auth_function.sh` writes for
+publishing, and a test keeps the two in agreement.
+
+### 13.3 What a recipe may and may not do
+
+* A snippet that installs a dependency uses `npm install` **without** `--registry`: the
+  address is in the environment. A literal registry URL in `commands/{build,test,patch,
+  install,verify}` is a lint failure.
+* A snippet that fetches upstream's own tarball (a baseline) reads `RUYI_NPM_BASELINE`
+  and refuses to run without it (`${VAR:?...}`), and **keeps a pinned
+  `sha256sum`/`sha512sum` check**: the digest is the actual guarantee, and it is what
+  makes a wrong registry loud instead of silent:
+
+  ```bash
+  BASELINE="${RUYI_NPM_BASELINE:?RUYI_NPM_BASELINE is not set}"
+  curl -fsSLO "${BASELINE%/}/pkg/-/pkg-1.0.0.tgz"
+  echo "<pinned sha512>  pkg-1.0.0.tgz" | sha512sum -c -
+  ```
+
+* A recipe that pins its own registry is allowed to name it in `.stat` (`npm.registry`),
+  which is the one case where the generated route renders a literal address.
+* Exceptions go in `.stat` with a reason, and a reason is mandatory:
+
+  ```yaml
+  mirrors:
+    allow:
+      - host: registry.npmjs.org
+        reason: pins an upstream release the group does not carry
+  ```
+
+### 13.4 The two-sided check
+
+`python3 scripts/check_mirrors.py` (run with the render self-check on every pull
+request) judges a URL by its context, not by its host:
+
+| Where | Rule |
+| --- | --- |
+| `commands/{build,test,patch,install,verify}` | no registry URL at all - use the injected address |
+| `commands/fetch` | a baseline URL is allowed, must match the baseline registry, and must come with a `sha256sum`/`sha512sum` |
+| `.stat` `npm.registry`, `npm_publish[].base.url` | must be the baseline registry |
+| `.stat` `npm_publish[].registry` | must equal `mirrors.yml` `npm.publish` |
+| `.github/templates/*.yml`, `scripts/*_template.sh` | placeholders (`{{mirror.npm.*}}`) only |
+| hosts in `mirrors.yml out_of_scope` | ignored - cargo, rustup, apt, images and git stay on their upstreams |
+
+Comments are not code: a snapshot whose registry mention is prose explaining this policy
+passes. Only live lines are judged.
+
+### 13.5 Rehearsing it without breaking anything
+
+Two drills, because one run cannot show both halves (`workflow_dispatch` →
+`mirror_drill`):
+
+| Drill | Blocks | Expected result | What it proves |
+| --- | --- | --- | --- |
+| `dependencies` | the baseline host | green (run against a cached tree, so no fetch) | installs never needed the public registry |
+| `baseline` | the dependency host | **red, loudly** | the baseline really comes from upstream |
+
+`scripts/mirror_drill.py` turns the choice into `--add-host <host>:127.0.0.1` for every
+container run, reading the host from `mirrors.yml`. A run without a drill passes no
+extra flags at all.

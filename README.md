@@ -389,6 +389,38 @@ Two things a self-hosted runner changes about the build:
   uid than the checkout can leave unreadable files. `./svc.sh install "$USER"` keeps
   them the same - and the same rule applies to the daemon host in the `DOCKER_HOST` case.
 
+## Where npm packages come from
+
+`mirrors.yml` at the repository root is the one place that says where a build reads npm
+packages, because two different addresses are involved and mixing them up is invisible:
+
+* **dependencies** - what `npm install` resolves while building or testing - come from
+  the group repository, so a recipe that needs a package this project publishes itself
+  (the riscv64 binding of a wrapper, say) finds it without reaching the public registry.
+  The rendered action writes one `.npmrc` and hands every container
+  `npm_config_registry` and `RUYI_NPM_DEPENDENCIES`.
+* **baselines** - upstream's own published release our tarball is built on - stay on
+  `registry.npmjs.org`. We republish under upstream's own name and version, so in a group
+  that name@version resolves to *our* modified tarball, and the group reports no
+  `dist.integrity`, which would turn the checksum check into a skipped one rather than a
+  failed one. The baseline takes no environment override; moving it is an edit to
+  `mirrors.yml` and a review.
+
+```bash
+python3 scripts/check_mirrors.py         # both directions, on every pull request
+python3 scripts/mirrors.py --show        # what the build will actually use
+```
+
+A dependency that names a registry itself, a baseline pointed at the group, or an
+exception without a stated reason all fail the check. Cargo crates, rustup, apt,
+container images and git clones keep their upstreams; `out_of_scope` in `mirrors.yml`
+lists them so the check can tell "not wired" from "forgotten".
+
+To rehearse the wiring, run the workflow manually with `mirror_drill=dependencies` (block
+upstream: installs must still work) and then `mirror_drill=baseline` (block the group: the
+fetch must fail loudly). Both are described in `docs/recipe-spec.md` §13.
+
+
 ## Publishing
 
 Every recipe names its registry in `.stat`; the examples below use
