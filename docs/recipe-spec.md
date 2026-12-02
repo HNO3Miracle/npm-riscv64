@@ -34,6 +34,10 @@ Rules:
   `packages/@scope/name/1.2.3` for a scoped one (two path segments). The path is the
   identity of the recipe, so it never carries a registry or a re-brand - that is what
   `npm_publish[].name` is for.
+* One version directory is one **release**, not necessarily one binary: a recipe
+  that declares `variants: [glibc, musl]` builds and tests the same release twice,
+  once per C library, and publishes one package that carries both files (§13 of
+  D43). The directory still holds one `.stat`, one `commands/` and one `patches/`.
 * Every directory inside a package - except `common` - is a **version** and must
   contain `.stat`. The set of version directories *is* the set of buildable
   recipes; a version directory without `.stat` is an error, not a draft.
@@ -67,8 +71,19 @@ npm:
 #            the target CPU
 toolchain: native        # native | cross
 
+# How many C libraries this version builds, in fixed order (D43). Omitted = [glibc].
+# Declaring two ABIs means two matrix jobs, two CI artifacts, two test images - and
+# one published package that carries both files.
+variants: [glibc]        # glibc | musl
+
+# The built artifact(s), relative to the source root. Two shapes:
+#   path: <glob>            - one ABI (the old form, still valid)
+#   glibc: / musl: <glob>   - one glob per declared variant
+# node-gyp-build expresses libc as a *file name* tag inside one directory
+# (pkg.glibc.node / pkg.musl.node); napi-rs uses one directory per target. A
+# `prebuilds/linux-riscv64-musl/` directory is ignored by node-gyp-build (measured).
 artifacts:
-  path: prebuilds/linux-riscv64/*.node    # glob, relative to the source root
+  path: prebuilds/linux-riscv64/*.node
 
 npm_publish:
   - role: main           # main | binary | binding
@@ -112,6 +127,9 @@ npm_publish:
 # recipe without this section is verified only inside the emulated container.
 physical:
   registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  # which ABIs the hardware run verifies; default = every declared variant. A subset
+  # is allowed (one runner may only exist for glibc) and is reported as untested.
+  variants: [glibc]
   # none (default, an open group) | token | basic - independent of npm_publish auth:
   # publishing uses a credential, reading a group repository need not.
   auth: none
@@ -146,6 +164,13 @@ Validation (the renderer refuses to build otherwise):
 | `upstream_increments[].patch` must live under `upstream/` and declare `touches` and `pr` | see §11 - those files are pull requests, not build inputs |
 | a `requires` entry must name another `npm_publish` entry of the same recipe, at the same version | a renamed dependency must not be silently accepted |
 | `toolchain` must be `native` or `cross` | the action only knows how to run those two build models |
+| `variants` must be a non-empty list of `glibc`/`musl`, in that fixed order, without duplicates | the list drives the matrix, the artifact names and the test image; a flip in order would rewrite every downstream name |
+| `artifacts` must use exactly one of the two shapes, and every declared variant needs its own glob | a job without a glob runs green and uploads nothing |
+| a variant's glob must not select another variant's files | the musl job would upload the glibc binary and look successful |
+| `npm_publish[].libc` is one ABI and must be declared in `variants` | a platform package is one ABI; two ABIs are two packages |
+| `overlay` paths must not carry an ABI tag | overlays are directories, and node-gyp-build tells ABIs apart by file name inside one directory |
+| `optional_dependencies` must name a platform package this recipe publishes | a wrapper pointing at a package that does not exist looks broken to a consumer |
+| `physical.variants` must be a subset of `variants` | a hardware run cannot verify an ABI the recipe does not build |
 | `physical.registry` is required and must be an http(s) URL | a hardware run installs from a registry a consumer can read, which need not be the one the recipe publishes to |
 | `physical.auth` must be `none`, `token` or `basic`, and `token`/`basic` need `physical.token_env` | the credential is read from an environment variable, never written into a recipe |
 | `physical.source` must be `registry` or `tarball` | two ways to get the bytes, nothing else |

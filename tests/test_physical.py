@@ -1027,7 +1027,7 @@ class ScopeSlugTests(unittest.TestCase):
         target = rl.Target(pkg="@scope/demo", ver="2.0.0", path=Path("/tmp/x"))
         self.assertNotIn("/", target.artifact_name)
         self.assertNotIn("@", target.artifact_name)
-        self.assertEqual(target.artifact_name, "scope-demo-2.0.0-riscv64")
+        self.assertEqual(target.artifact_name, "scope-demo-2.0.0-riscv64-glibc")
 
 
 class RealRecipeTests(unittest.TestCase):

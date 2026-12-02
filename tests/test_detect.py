@@ -252,7 +252,7 @@ class DetectOutputTests(unittest.TestCase):
             payload = json.loads(keys["targets"])
             self.assertEqual(payload[0]["pkg"], "@scope/demo")
             self.assertEqual(payload[0]["slug"], "scope-demo/2.0.0")
-            self.assertEqual(payload[0]["artifact"], "scope-demo-2.0.0-riscv64")
+            self.assertEqual(payload[0]["artifact"], "scope-demo-2.0.0-riscv64-glibc")
             self.assertEqual(payload[0]["artifact_glob"], "build/*.node")
 
 

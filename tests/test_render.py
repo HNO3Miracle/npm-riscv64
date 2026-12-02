@@ -233,7 +233,7 @@ class RecipeTests(unittest.TestCase):
         self.repo.add_recipe("@demo/pkg", "1.2.3")
         target = rl.find_target(self.repo.packages, "@demo/pkg", "1.2.3")
         self.assertEqual(target.slug_pkg, "demo-pkg")
-        self.assertEqual(target.artifact_name, "demo-pkg-1.2.3-riscv64")
+        self.assertEqual(target.artifact_name, "demo-pkg-1.2.3-riscv64-glibc")
 
     def test_render_produces_valid_composite_action(self):
         self.repo.add_recipe("@demo/pkg", "1.0.0")
