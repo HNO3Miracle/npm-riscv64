@@ -718,6 +718,22 @@ For the musl ABI: `--image npm-riscv64/toolchain:cross-musl` (or `:musl` for a n
 recipe) with `--test-image npm-riscv64/toolchain:musl`, plus `--variant musl` so the
 action is rendered for that ABI - it refuses a pair whose libc does not match.
 
+Building `:cross-musl` is the only image build that reaches outside Debian and Rust: it
+downloads the riscv64 musl cross toolchain from `musl.cc`, verifies its sha256 and
+refuses to finish if the toolchain links glibc. `MUSL_CROSS_URL` / `MUSL_CROSS_SHA256`
+are build args, so a runner that cannot reach that host needs
+
+```bash
+docker buildx build --platform linux/amd64 -f docker/riscv64-cross.Dockerfile \
+    --build-arg MUSL_CROSS=1 \
+    --build-arg MUSL_CROSS_URL=<a mirror of riscv64-linux-musl-cross.tgz> \
+    --build-arg MUSL_CROSS_SHA256=<its sha256> \
+    --tag <image>:cross-musl --push .
+```
+
+rather than an edit to the Dockerfile. curl's exit code 28 is "could not connect",
+which is about the network path, not about a missing file.
+
 It takes a local image when one exists and otherwise pulls it. In CI the image is published once
 by the `toolchain-image` workflow and pulled per run - building it per run costs
 minutes of emulated package installs and can silently succeed without producing a

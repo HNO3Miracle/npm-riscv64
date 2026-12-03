@@ -1201,7 +1201,9 @@ rolldown 只需要交叉 gcc 做链接，不涉及该限制。
     （空 glob 在别处全是绿的）。
   * 阶段 4：`docker/riscv64-musl.Dockerfile`（Alpine，构建期自证 loader + 小 C 程序链到 musl）、
     `MUSL_CROSS=1` 的 cross 镜像（musl.cc 工具链 + `riscv64gc-unknown-linux-musl`）、`toolchain-image.yml`
-    两个新 tag；本地实建两者并对真镜像验证过宿主断言。
+    两个新 tag；本地实建两者并对真镜像验证过宿主断言。工具链下载后来加固：可重试/可续传、sha256 钉死、
+    `MUSL_CROSS_URL`/`MUSL_CROSS_SHA256` 可覆盖（CI 首次失败是 runner 连不上 musl.cc，见 change-log §12），
+    并在构建期断言探针的 interpreter 是 `/lib/ld-musl-riscv64.so.1`。
   * 阶段 5：三配方全部双 ABI。bufferutil / utf-8-validate 用**文件名标签**（`*.glibc.node` / `*.musl.node`），
     rolldown 用**两个平台包**（`-gnu` / `-musl`）且**每 ABI 一个 binding 目录**（publish 按目录整打，
     合并树里同目录会两个二进制互相串包）；每个 build/test 都断言"文件名的 ABI 与它真实链接的 C 库一致"。

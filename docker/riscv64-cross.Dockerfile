@@ -20,11 +20,20 @@
 # toolchain every other recipe uses.
 # amd64 is also the default platform, but it is written out for the same reason as
 # the riscv64 image: a mis-typed build should fail loudly instead of producing an
-# image for the wrong architecture under a name that promises otherwise.
+# image for the wrong architecture under a name that promises otherwise. buildx lints
+# this ("FROM --platform flag should not use a constant value"); that warning is the
+# point of the line - an amd64 cross compiler image built on any host must stay
+# amd64, so the value cannot be inherited from the build platform.
 FROM --platform=linux/amd64 debian:trixie-slim
 
 # 0 (default) = glibc only; 1 = also carry the riscv64 musl cross toolchain.
 ARG MUSL_CROSS=0
+# Where that toolchain comes from, and what it must hash to. musl.cc is a small host and
+# the download is the one step of this image that reaches outside Debian and Rust; both
+# values are overridable so a runner that cannot reach musl.cc needs a build arg, not an
+# edit (see .dsh/change-logs/组仓库依赖与多C库-2026-12-02.md §12).
+ARG MUSL_CROSS_URL=https://musl.cc/riscv64-linux-musl-cross.tgz
+ARG MUSL_CROSS_SHA256=db0bc413bd4a93f2012cc74b9ba0c4af29d8bc18b88e9c61998738ccb918604b
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -70,10 +79,43 @@ RUN set -eux; \
 # glibc-hosted and link against the glibc sysroot, which is the one thing a musl build
 # must not do. The Rust musl target is installed alongside it, and rustup's default
 # toolchain for the gnu target stays untouched.
+#
+# The download is retried and resumable: a runner that cannot connect is a different
+# problem from one that downloads slowly, and neither should cost a rebuild of the
+# half-hour of apt and rustup above. It is also checksum-verified, so a truncated or
+# substituted file fails here rather than as a linker error inside a recipe build.
 RUN set -eux; \
     if [ "$MUSL_CROSS" = "1" ]; then \
-      curl --proto '=https' --tlsv1.2 -fsSL \
-        https://musl.cc/riscv64-linux-musl-cross.tgz -o /tmp/musl-cross.tgz; \
+      for attempt in 1 2 3; do \
+        if curl --proto '=https' --tlsv1.2 -fL --retry 5 --retry-all-errors \
+             --retry-delay 5 --connect-timeout 20 --max-time 900 -C - \
+             "$MUSL_CROSS_URL" -o /tmp/musl-cross.tgz; then \
+          break; \
+        fi; \
+        echo "musl cross toolchain: download attempt $attempt failed" >&2; \
+        if [ "$attempt" = 3 ]; then \
+          echo "ERROR: cannot download $MUSL_CROSS_URL" >&2; \
+          echo "  This is the one step of this image that leaves Debian and Rust. Check that" >&2; \
+          echo "  the runner can reach that host (curl's exit 28 means it could not connect," >&2; \
+          echo "  not that the file is missing), then retry; or build with" >&2; \
+          echo "  --build-arg MUSL_CROSS_URL=<mirror of the same tarball> / " >&2; \
+          echo "  --build-arg MUSL_CROSS_SHA256=<its hash>." >&2; \
+          exit 1; \
+        fi; \
+        sleep 10; \
+      done; \
+      if [ -n "$MUSL_CROSS_SHA256" ]; then \
+        # A mismatch is either a corrupted transfer or a tarball musl.cc regenerated; \
+        # the fix is the same either way - check the host and update MUSL_CROSS_SHA256. \
+        echo "$MUSL_CROSS_SHA256  /tmp/musl-cross.tgz" | sha256sum -c - || { \
+          echo "ERROR: $MUSL_CROSS_URL does not hash to MUSL_CROSS_SHA256" >&2; \
+          echo "  sha256 of what arrived:" >&2; \
+          sha256sum /tmp/musl-cross.tgz >&2; \
+          exit 1; \
+        }; \
+      else \
+        echo "musl cross toolchain: no MUSL_CROSS_SHA256 given, skipping the integrity check"; \
+      fi; \
       tar -xzf /tmp/musl-cross.tgz -C /opt; \
       rm -f /tmp/musl-cross.tgz; \
       rustup target add riscv64gc-unknown-linux-musl; \
@@ -81,6 +123,15 @@ RUN set -eux; \
       printf 'int main(void){return 0;}\n' > /tmp/probe.c; \
       /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc -o /tmp/probe /tmp/probe.c; \
       file /tmp/probe; \
+      # The toolchain downloaded is the one that was asked for: a glibc toolchain under \
+      # this name would build every musl recipe "successfully" and produce glibc binaries. \
+      # The interpreter is a program header, not a .dynamic entry, so it is read with -l. \
+      if ! /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -l /tmp/probe \
+           | grep -q "/lib/ld-musl-riscv64.so.1"; then \
+        echo "ERROR: the probe this toolchain built is not musl-linked:" >&2; \
+        /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -l /tmp/probe | head -20 >&2; \
+        exit 1; \
+      fi; \
       rm -f /tmp/probe /tmp/probe.c; \
     else \
       echo "musl cross toolchain not requested (MUSL_CROSS=$MUSL_CROSS)"; \

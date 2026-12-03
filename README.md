@@ -194,7 +194,7 @@ that declares `variants: [glibc, musl]` needs both:
 | `npm-riscv64-toolchain:riscv64` | `native` glibc (default) | riscv64 Debian base, node, node-gyp, native build tools |
 | `npm-riscv64-toolchain:musl` | `native` musl | riscv64 Alpine base, node, build-base; **the runtime a musl artifact is tested in** |
 | `npm-riscv64-toolchain:cross` | `cross` glibc | amd64 base, pinned rust toolchain + `riscv64-linux-gnu` gcc, cross linker env |
-| `npm-riscv64-toolchain:cross-musl` | `cross` musl | the same, plus the `riscv64-linux-musl` toolchain (`MUSL_CROSS=1`) |
+| `npm-riscv64-toolchain:cross-musl` | `cross` musl | the same, plus the `riscv64-linux-musl` toolchain (`MUSL_CROSS=1`, downloaded from `musl.cc` and checksum-verified) |
 
 A cross recipe builds in its amd64 image and *tests* in the riscv64 runtime of the ABI
 it built, so the artifact is still executed on the target CPU with the loader it links
@@ -214,11 +214,17 @@ docker build --platform linux/riscv64 \
 docker build --platform linux/amd64 \
   -f docker/riscv64-cross.Dockerfile \
   -t ghcr.io/<owner>/npm-riscv64-toolchain:cross .
-# the same Dockerfile, with the musl cross toolchain added
+# the same Dockerfile, with the musl cross toolchain added. This is the one build that
+# reaches outside Debian and Rust (the toolchain comes from musl.cc); if the host is not
+# reachable from where you build, point it at a mirror of the same tarball instead of
+# editing the Dockerfile.
 docker build --platform linux/amd64 \
   -f docker/riscv64-cross.Dockerfile \
   --build-arg MUSL_CROSS=1 \
   -t ghcr.io/<owner>/npm-riscv64-toolchain:cross-musl .
+# ...with a mirror:
+#   --build-arg MUSL_CROSS_URL=<mirror of riscv64-linux-musl-cross.tgz> \
+#   --build-arg MUSL_CROSS_SHA256=<its sha256>
 
 # publish them (needs a token with write:packages)
 echo "$GH_TOKEN" | docker login ghcr.io -u <owner> --password-stdin
