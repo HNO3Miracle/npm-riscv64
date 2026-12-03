@@ -9,7 +9,10 @@ The single source is ``mirrors.yml`` at the repository root (``.dsh/plan.md`` D4
 * ``ecosystems.npm.baseline`` - the upstream registry our published tarball is based on.
   This one must stay public: we republish under upstream's own name and version, so a
   group resolves that name@version to *our* modified tarball, and the group reports no
-  ``dist.integrity`` at all (measured 2026-12-02) - reading from it would hand back the
+  ``dist.integrity`` for the versions it serves itself (measured 2026-12-02, refined
+  2026-12-03: proxied versions keep npmjs's integrity, the group's own copies - ours and
+  its repackes - carry none, and a repack that dropped files is indistinguishable from
+  an intact one without it, see check_registry_holes.py) - reading from it would hand back the
   wrong tree with the checksum check silently skipped. There is deliberately no
   environment override for it: moving the baseline is a reviewed configuration change.
 * ``ecosystems.npm.publish`` - where recipes publish. Recorded here so the renderer can

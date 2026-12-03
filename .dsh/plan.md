@@ -1211,6 +1211,10 @@ rolldown 只需要交叉 gcc 做链接，不涉及该限制。
     `*.musl.node`；glibc 路径仍解析 `*.glibc.node`。rolldown musl 首跑就抓到两个真 bug：
     `riscv.triple` 仍写死 gnu（cargo 因此编出 glibc 二进制）、以及 musl 检查用 `grep libc.so` 会和
     glibc 的 `libc.so.6` 前缀撞车 —— 两处都已修。
+  * 附：组仓库会把个别版本重打成交残缺 tarball（`dist.integrity` 为空是其指纹），`npm install` 不报错、
+    运行期才缺文件。检测工具 `scripts/check_registry_holes.py`；recipes 用依赖级 `overrides` 钉住可用版本
+    （bufferutil/utf-8-validate → yargs 17.7.2，rolldown 测试 → esbuild 0.28.2），仓库修好后删除。
+    见 change-log §14。
   * 阶段 6：`physical.variants`（三配方均 `[glibc]`）；真机侧读宿主 libc，与声明的集合不符按
     **environment** 失败（这是机器问题不是产物问题）；报告新增 `host.libc` 与
     `variants.{verified,unverified}`，摘要表写出"glibc (not musl)"并单列 "Partially verified"；

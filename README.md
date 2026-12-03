@@ -436,9 +436,12 @@ packages, because two different addresses are involved and mixing them up is inv
 * **baselines** - upstream's own published release our tarball is built on - stay on
   `registry.npmjs.org`. We republish under upstream's own name and version, so in a group
   that name@version resolves to *our* modified tarball, and the group reports no
-  `dist.integrity`, which would turn the checksum check into a skipped one rather than a
-  failed one. The baseline takes no environment override; moving it is an edit to
-  `mirrors.yml` and a review.
+  `dist.integrity` for the copies it serves itself, which would turn the checksum check
+  into a skipped one rather than a failed one. The baseline takes no environment override;
+  moving it is an edit to `mirrors.yml` and a review. The same missing-integrity
+  fingerprint is how a *repacked* upstream version shows up - one that resolves, downloads
+  and then fails on a file that was not in the tarball (`scripts/check_registry_holes.py`
+  lists those, and the recipes pin around them until the registry is repaired).
 
 ```bash
 python3 scripts/check_mirrors.py         # both directions, on every pull request

@@ -5,5 +5,8 @@
   "description": "Upstream's own JavaScript tests, run against the installed package on riscv64.",
   "devDependencies": {
     "vitest": "^3.2.4"
+  },
+  "overrides": {
+    "esbuild": "0.28.2"
   }
 }
