@@ -6,6 +6,8 @@ way GitHub Actions drives it (three-dot for pull requests, two-dot for pushes).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -489,11 +491,14 @@ class BuildInputNarrowingTests(unittest.TestCase):
         )
         saved = dict(os.environ)
         os.environ.update(env)
+        buffer = io.StringIO()
         try:
-            code = dt.main(cwd=self.root)
+            with contextlib.redirect_stdout(buffer):
+                code = dt.main(cwd=self.root)
         finally:
             os.environ.clear()
             os.environ.update(saved)
+        self.last_stdout = buffer.getvalue()
         self.assertEqual(code, 0)
         keys = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
         return json.loads(keys["targets"])
@@ -575,6 +580,50 @@ class BuildInputNarrowingTests(unittest.TestCase):
             sorted((entry["pkg"], entry["ver"], entry["mode"]) for entry in payload),
             [(pkg, ver, "publish") for pkg, ver in self.everything],
         )
+
+    def test_a_manual_run_without_republish_says_why_publishing_is_absent(self):
+        # The user-visible symptom of the D5 gate is a *skipped* publish job, which says
+        # nothing on its own. Six passing build jobs next to a silent skip is exactly the
+        # shape that reads like "publishing is broken", so the run has to explain itself.
+        self.insert_after_step_start("build", "echo probe-build")
+        payload = self.run_main(event="workflow_dispatch", before="")
+        self.assertTrue(payload, "a recipe change should still build")
+        self.assertIn("::notice title=publish skipped::", self.last_stdout)
+        self.assertIn("republish=true", self.last_stdout)
+        self.assertIn("were built but nothing will be delivered", self.last_stdout)
+
+    def test_a_push_does_not_claim_publishing_is_skipped(self):
+        self.insert_after_step_start("build", "echo probe-build")
+        payload = self.run_main(event="push", before=self.repo_previous_commit())
+        self.assertTrue(payload)
+        self.assertNotIn("::notice title=publish skipped::", self.last_stdout)
+
+    def test_a_pull_request_says_the_merge_is_the_gate(self):
+        # A pull request that really builds something: six green jobs and no publish, which
+        # is the run somebody reads as a broken publish step.
+        self.insert_after_step_start("build", "echo probe-build")
+        payload = self.run_main(event="pull_request", before="")
+        self.assertTrue(payload)
+        self.assertIn("::notice title=publish skipped::", self.last_stdout)
+        self.assertIn("never a pull request", self.last_stdout)
+
+    def test_a_run_with_nothing_to_build_says_nothing(self):
+        # An empty run needs no explanation: there is nothing to build *and* nothing to
+        # deliver, so an annotation would only add noise.
+        self.insert_after_step_start("publish", 'echo "[publish] replaced"')
+        payload = self.run_main(event="pull_request", before="")
+        self.assertEqual(payload, [])
+        self.assertNotIn("::notice title=publish skipped::", self.last_stdout)
+
+    def test_skip_publish_variable_is_named_when_it_is_set(self):
+        self.insert_after_step_start("build", "echo probe-build")
+        os.environ["SKIP_PUBLISH"] = "true"
+        try:
+            payload = self.run_main(event="workflow_dispatch", before="")
+        finally:
+            del os.environ["SKIP_PUBLISH"]
+        self.assertTrue(payload)
+        self.assertIn("SKIP_PUBLISH is set", self.last_stdout)
 
     def test_new_branch_still_rebuilds_everything(self):
         # No base commit to compare with: fall back to building every recipe.

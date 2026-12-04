@@ -527,6 +527,20 @@ def main(cwd: Path | None = None) -> int:
     # publish is only allowed after the merge lands on the default branch (D5), or when
     # an operator explicitly asks for a re-delivery of the cached trees.
     publish = "true" if (publish_allowed and publish_payload) else "false"
+    if publish == "false" and publish_payload:
+        # A skipped job says nothing in the run page, and "publish did not happen" is then
+        # indistinguishable from "publish failed". This annotation is the only place a run
+        # explains itself, so it names the actual reason rather than a policy sentence.
+        if os.environ.get("SKIP_PUBLISH", "").lower() in ("1", "true", "yes"):
+            reason = "SKIP_PUBLISH is set in the repository variables"
+        elif event == "workflow_dispatch":
+            reason = "a manual run publishes only with republish=true; a push to the default branch publishes too"
+        else:
+            reason = "publishing follows the merge onto the default branch, never a pull request (D5)"
+        print(
+            f"::notice title=publish skipped::{reason}; "
+            f"{len(publish_payload)} recipe(s) were built but nothing will be delivered"
+        )
     outputs = {
         "targets": compact,
         "publish_targets": publish_targets,

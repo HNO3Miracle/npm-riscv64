@@ -69,6 +69,9 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           BEFORE_SHA: ${{ github.event.before }}
           REPUBLISH: ${{ inputs.republish || 'false' }}
+          # Read here as well as in the publish job's `if:`, so the run can say *why*
+          # publishing is not part of it instead of leaving a silent skipped job.
+          SKIP_PUBLISH: ${{ vars.SKIP_PUBLISH }}
         run: python3 scripts/detect_targets.py
 
       - name: Render self-check
