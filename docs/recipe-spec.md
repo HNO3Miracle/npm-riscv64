@@ -603,9 +603,11 @@ detect → build (pkg@ver [glibc])  ↘
 
 * the build job never publishes; it uploads its artifact *and* its tree, cache hit or not
   (the publish job needs this run's copy);
-* the publish job matches the trees by prefix (`<pkg>-<ver>-riscv64-tree-*`), because the
-  full names carry a build key that includes the image id, which the publish job does not
-  have;
+* the publish job matches the trees by prefix (`<pkg>-<ver>-riscv64-<variant>-tree-*`),
+  because the full names carry a build key that includes the image id, which the publish
+  job does not have. The ABI segment is part of every tree name (§9.1), so a pattern
+  without it matches nothing at all - the shape of a publish job that fails right after
+  six green build jobs;
 * before publishing it runs `scripts/assert_variants.py`, which checks that the assembled
   tree matches what `.stat` declares - one glob per variant, each matching at least one
   file. A job that arrived with an empty glob is green everywhere else, and the package
@@ -642,8 +644,10 @@ merge commit that follows it.
 
 Cache unit is the **tree**, not just the artifact: publish needs the source tree and
 the test needs `node_modules` to resolve the prebuild like a consumer would. `.git` is
-excluded. Artifact name: `<slug>-<ver>-riscv64-tree-<key>` (e.g.
-`ruyisdk-bufferutil-4.2.0-riscv64-tree-77f1d80d3571`), retention 90 days.
+excluded. Artifact name: `<slug>-<ver>-riscv64-<variant>-tree-<key>` - the ABI is in the
+name because one build job produces one ABI, so the set of trees *is* the set of
+variants (e.g. `bufferutil-4.2.0-riscv64-glibc-tree-77f1d80d3571` and its musl twin),
+retention 90 days.
 
 On a hit the action receives `reuse: true`, which skips fetch, patch and build. The
 **test step still runs** - a restored artifact is validated like a fresh one - and
