@@ -26,18 +26,21 @@ const path = require('node:path');
 const pkgDir = process.argv[2];
 const emit = (kind, ...fields) => process.stdout.write([kind, ...fields].join('\t') + '\n');
 
-// node-gyp-build resolves prebuilds/<platform>-<arch>/<name>.node; upstream also ships
-// a musl variant for linux-x64, and this recipe ships glibc only, so the resolved name
-// must be the plain one.
+// node-gyp-build resolves prebuilds/<platform>-<arch>/<name>.<libc>.node, and the tag
+// is the ABI: an untagged file would be picked for *either* libc, which is the whole
+// reason this recipe tags them. Which ABI this run may execute comes from the recipe
+// (PHYSICAL_VARIANTS), so the expectation cannot go stale when a variant is added.
 // node-gyp-build is the package's own dependency, and npm may hoist it next to
 // the installed package: resolver paths are anchored on the package directory, not
 // on this script, which lives in the wrapper's temporary directory.
 const gypBuild = require(require.resolve('node-gyp-build', { paths: [pkgDir] }));
 const resolved = gypBuild.path(pkgDir);
 emit('fact', 'binding', resolved);
+const abi = (process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0];
+const expected = 'utf-8-validate.' + abi + '.node';
 assert.ok(
-  resolved.endsWith('prebuilds/linux-riscv64/utf-8-validate.node'),
-  `node-gyp-build picked ${resolved}, expected prebuilds/linux-riscv64/utf-8-validate.node`
+  resolved.endsWith(expected),
+  `node-gyp-build picked ${resolved}, expected .../${expected}`
 );
 emit('check', 'resolved', 'ok', resolved);
 
@@ -92,3 +95,38 @@ if [ -z "$binding" ]; then
   exit 14
 fi
 physical_elf "$binding" || exit 14
+
+# Only one ABI can be *executed* here - this machine provides one C library, and the
+# wrapper reports the other as not verified. What the other ABI's file still has to
+# satisfy is presence and architecture: a package that shipped one prebuild while
+# promising two must not pass this run unnoticed.
+executed_abi="$(basename "$binding")"
+executed_abi="${executed_abi##*.}"
+executed_abi="${executed_abi%%.*}"
+for abi in glibc musl; do
+  companion="$pkg_dir/prebuilds/linux-riscv64/$pkg.$abi.node"
+  if [ ! -f "$companion" ]; then
+    # Declared but absent is a defect: the publish job merges every variant's tree into
+    # one package, so a package that promises two ABIs and carries one is broken. An
+    # ABI the recipe does not declare is simply not part of this package.
+    case " ${PHYSICAL_UNVERIFIED_VARIANTS:-} " in
+      *" $abi "*)
+        physical_check "companion-$abi" error "$(basename "$companion") is missing, but the recipe declares $abi"
+        exit 14
+        ;;
+      *)
+        physical_check "companion-$abi" unknown "not a declared ABI of this package"
+        continue
+        ;;
+    esac
+  fi
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    physical_fact "not_executed_$abi" "$companion"
+    echo "[verify] $abi prebuild present; execution is out of scope on this runner"
+  fi
+done

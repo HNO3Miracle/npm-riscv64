@@ -10,7 +10,9 @@ pull-request and the post-merge workflow:
 
 Output (``GITHUB_OUTPUT``)::
 
-    targets=[{"pkg":"bufferutil","ver":"4.2.0","dir":"packages/...","slug":"..."}]
+    targets=[{"pkg":"bufferutil","ver":"4.2.0","dir":"packages/...","slug":"...",
+              "variant":"glibc","artifact":"bufferutil-4.2.0-riscv64-glibc",...}]
+    publish_targets=[{"pkg":"bufferutil","ver":"4.2.0","variants":["glibc","musl"],...}]
     has_targets=true
     self_check=true|false
 
@@ -254,26 +256,48 @@ def narrow_by_build_inputs(
                     return result.stdout.strip().splitlines()[-1]
             return None
 
+        def base_key_command(prefix: list[str], target: "rl.Target", variant: str) -> list[str]:
+            return [
+                *prefix, "--root", str(base_dir), "--template", template,
+                "--pkg", target.pkg, "--ver", target.ver, "--variant", variant,
+            ]
+
         kept: list[rl.Target] = []
         for target in candidates:
-            result = subprocess.run(
-                [*command_prefix, "--root", str(base_dir), "--template", template,
-                 "--pkg", target.pkg, "--ver", target.ver],
-                capture_output=True, text=True, check=False,
-            )
-            if result.returncode != 0:
-                print(
-                    f"# {target.ident}: cannot compute the base key "
-                    f"({result.stderr.strip().splitlines()[-1:] or 'no output'}), keeping it",
-                    file=sys.stderr,
-                )
-                kept.append(target)
-                continue
-            base_key = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+            # A recipe is kept when any of its ABIs drifted, and then every variant is
+            # rebuilt: the build steps are shared, so this is not split per variant
+            # (D43/V8). An unreadable .stat keeps the recipe too - it gets reported.
             try:
-                head_key = build_key.build_key(
-                    cwd, target.pkg, target.ver, template=cwd / template_path
+                variants = rl.variants_of(rl.load_stat(target))
+            except rl.RecipeError:
+                variants = [rl.DEFAULT_VARIANT]
+
+            base_keys: dict[str, str] = {}
+            missing_base = False
+            for variant in variants:
+                result = subprocess.run(
+                    base_key_command(command_prefix, target, variant),
+                    capture_output=True, text=True, check=False,
                 )
+                if result.returncode != 0:
+                    missing_base = True
+                    print(
+                        f"# {target.ident} [{variant}]: cannot compute the base key "
+                        f"({result.stderr.strip().splitlines()[-1:] or 'no output'}), keeping it",
+                        file=sys.stderr,
+                    )
+                    break
+                base_keys[variant] = (
+                    result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+                )
+
+            head_keys: dict[str, str] = {}
+            try:
+                for variant in variants:
+                    head_keys[variant] = build_key.build_key(
+                        cwd, target.pkg, target.ver,
+                        template=cwd / template_path, variant=variant,
+                    )
                 head_publish = build_key.publish_key(
                     cwd, target.pkg, target.ver, template=cwd / template_path
                 )
@@ -281,24 +305,35 @@ def narrow_by_build_inputs(
                 print(f"# {target.ident}: cannot compute the head key ({exc}), keeping it", file=sys.stderr)
                 kept.append(target)
                 continue
-            if base_key != head_key:
-                print(
-                    f"# {target.ident}: build inputs changed ({base_key or 'none'} -> {head_key})",
-                    file=sys.stderr,
-                )
+
+            if missing_base:
                 kept.append(target)
                 continue
+
+            drifted = {v: (base_keys.get(v), head_keys.get(v)) for v in variants
+                       if base_keys.get(v) != head_keys.get(v)}
+            if drifted:
+                for variant, (before, after) in drifted.items():
+                    print(
+                        f"# {target.ident} [{variant}]: build inputs changed "
+                        f"({before or 'none'} -> {after or 'none'})",
+                        file=sys.stderr,
+                    )
+                kept.append(target)
+                continue
+
+            changed_keys = ", ".join(f"{v}={head_keys[v]}" for v in variants)
             base_publish = base_publish_key(target)
             if base_publish is None:
                 print(
-                    f"# {target.ident}: build inputs unchanged (key {head_key}), "
+                    f"# {target.ident}: build inputs unchanged ({changed_keys}), "
                     "cannot compare publish inputs, skipping the build and not re-publishing",
                     file=sys.stderr,
                 )
                 continue
             if base_publish != head_publish:
                 print(
-                    f"# {target.ident}: build inputs unchanged (key {head_key}), "
+                    f"# {target.ident}: build inputs unchanged ({changed_keys}), "
                     f"publish inputs changed ({base_publish} -> {head_publish}): "
                     "restoring the cached tree and publishing only",
                     file=sys.stderr,
@@ -306,7 +341,7 @@ def narrow_by_build_inputs(
                 kept.append(rl.Target(pkg=target.pkg, ver=target.ver, path=target.path, mode="publish"))
                 continue
             print(
-                f"# {target.ident}: build inputs unchanged (key {head_key}), skipping",
+                f"# {target.ident}: build inputs unchanged ({changed_keys}), skipping",
                 file=sys.stderr,
             )
         return kept
@@ -333,13 +368,19 @@ def verify_recipes(targets: list[rl.Target]) -> list[str]:
 
 def target_payload(target: "rl.Target", stat: dict) -> dict:
     """Describe one matrix entry: everything build.yml needs to run this recipe."""
-    glob = str((stat.get("artifacts") or {}).get("path") or "")
+    glob = rl.artifact_glob(stat, target.variant)
     return {
         "pkg": target.pkg,
         "ver": target.ver,
         "dir": target.path.as_posix(),
-        "slug": f"{target.slug_pkg}/{target.slug_ver}",
+        # The job name says which ABI it builds; the recipe is the same for both.
+        "slug": f"{target.slug_pkg}/{target.slug_ver}/{target.variant}",
+        # One artifact per ABI - the name is ours, so it can say which one it holds.
         "artifact": target.artifact_name,
+        # The recipe-level name, for the publish job that collects every variant.
+        "recipe_artifact": target.recipe_artifact_name,
+        "variant": target.variant,
+        "libc": target.variant,
         # Which images the job needs: a cross recipe builds on amd64 and tests on
         # riscv64, so the workflow pulls two images instead of one.
         "toolchain": rl.toolchain_kind(stat),
@@ -348,6 +389,39 @@ def target_payload(target: "rl.Target", stat: dict) -> dict:
         # "build" or "publish": the workflow restores a cached tree for the latter.
         "mode": getattr(target, "mode", "build"),
     }
+
+
+def recipe_payloads(payload: list[dict]) -> list[dict]:
+    """Collapse the per-ABI matrix entries into one entry per recipe, for publishing.
+
+    The publish job needs to know which ABIs it should find in the tree it assembles,
+    and it must be able to tell that a variant is missing instead of publishing a
+    package that silently lost a binary (D43/A1).
+    """
+    by_recipe: dict[tuple[str, str], dict] = {}
+    for entry in payload:
+        key = (str(entry.get("pkg")), str(entry.get("ver")))
+        bucket = by_recipe.get(key)
+        if bucket is None:
+            slug = f"{entry.get('slug', '')}".rsplit("/", 1)[0]
+            bucket = {
+                "pkg": entry.get("pkg"),
+                "ver": entry.get("ver"),
+                "dir": entry.get("dir"),
+                "slug": slug,
+                "recipe_artifact": entry.get("recipe_artifact"),
+                "toolchain": entry.get("toolchain"),
+                "mode": entry.get("mode", "build"),
+                "variants": [],
+            }
+            by_recipe[key] = bucket
+        variant = str(entry.get("variant"))
+        if variant not in bucket["variants"]:
+            bucket["variants"].append(variant)
+        # A build anywhere in the recipe means the tree has to be built, not restored.
+        if entry.get("mode", "build") == "build":
+            bucket["mode"] = "build"
+    return [by_recipe[key] for key in sorted(by_recipe)]
 
 
 def main(cwd: Path | None = None) -> int:
@@ -424,6 +498,11 @@ def main(cwd: Path | None = None) -> int:
             )
         targets = [target for target in targets if target.mode != "publish"]
 
+    # One entry per (recipe, declared ABI). Expansion happens last: change detection,
+    # narrowing and the publish gate all work per recipe, because one directory is one
+    # release - what differs per ABI is what each job builds (D43/A1).
+    targets = rl.variant_targets(root, targets)
+
     problems = rl.repository_problems(root) + verify_recipes(targets)
     if problems:
         print("error: the recipe tree is not valid, refusing to build:", file=sys.stderr)
@@ -440,11 +519,31 @@ def main(cwd: Path | None = None) -> int:
             return 1
         payload.append(target_payload(t, stat))
     compact = json.dumps(payload, separators=(",", ":"))
+    # Publishing is one job per recipe, not one per ABI (D43/A1): a published package
+    # carries every variant's files, so it can only be assembled once all of them are
+    # built. The publish matrix is therefore the recipe-level view of the same payload.
+    publish_payload = recipe_payloads(payload)
+    publish_targets = json.dumps(publish_payload, separators=(",", ":"))
     # publish is only allowed after the merge lands on the default branch (D5), or when
     # an operator explicitly asks for a re-delivery of the cached trees.
-    publish = "true" if (publish_allowed and payload) else "false"
+    publish = "true" if (publish_allowed and publish_payload) else "false"
+    if publish == "false" and publish_payload:
+        # A skipped job says nothing in the run page, and "publish did not happen" is then
+        # indistinguishable from "publish failed". This annotation is the only place a run
+        # explains itself, so it names the actual reason rather than a policy sentence.
+        if os.environ.get("SKIP_PUBLISH", "").lower() in ("1", "true", "yes"):
+            reason = "SKIP_PUBLISH is set in the repository variables"
+        elif event == "workflow_dispatch":
+            reason = "a manual run publishes only with republish=true; a push to the default branch publishes too"
+        else:
+            reason = "publishing follows the merge onto the default branch, never a pull request (D5)"
+        print(
+            f"::notice title=publish skipped::{reason}; "
+            f"{len(publish_payload)} recipe(s) were built but nothing will be delivered"
+        )
     outputs = {
         "targets": compact,
+        "publish_targets": publish_targets,
         "has_targets": "true" if payload else "false",
         "self_check": "true" if self_check else "false",
         "publish": publish,
@@ -453,7 +552,12 @@ def main(cwd: Path | None = None) -> int:
 
     print(f"# event={event} changed={len(changed)} targets={len(payload)} self_check={self_check}")
     for entry in payload:
-        print(f"  - {entry['pkg']}@{entry['ver']}  ({entry['dir']})  [{entry['mode']}]")
+        print(f"  - {entry['pkg']}@{entry['ver']} [{entry['variant']}]  ({entry['dir']})  [{entry['mode']}]")
+    for entry in publish_payload:
+        print(
+            f"  publish {entry['pkg']}@{entry['ver']} after "
+            f"{'+'.join(entry['variants'])}  ({entry['recipe_artifact']})"
+        )
 
     for key, value in outputs.items():
         print(f"{key}={value}")

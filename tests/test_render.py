@@ -24,6 +24,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+import mirrors as mo  # noqa: E402
 import recipe_lib as rl  # noqa: E402
 import render  # noqa: E402
 
@@ -46,12 +47,19 @@ npm_publish:
 """
 
 
+#: The real wiring file. A miniature repository is still a repository: the renderer
+#: reads mirrors.yml for the npm addresses it hands to containers, and inventing one
+#: in each fixture would let the real file rot unnoticed.
+MIRRORS = (REPO_ROOT / "mirrors.yml").read_text(encoding="utf-8")
+
+
 class TempRepo:
     """Helper that materialises a small recipe tree on disk."""
 
     def __init__(self, root: Path):
         self.root = root
         self.packages = root / "packages"
+        (root / "mirrors.yml").write_text(MIRRORS, encoding="utf-8")
 
     def _write(self, relative: str, content: str) -> Path:
         path = self.root / relative
@@ -180,6 +188,87 @@ class RecipeTests(unittest.TestCase):
             **extra,
         )
 
+    # ----------------------------------------------------------------------
+    # ABI variants (D43): one recipe, one action per ABI, no cross-ABI guessing
+    # ----------------------------------------------------------------------
+
+    def two_variant_stat(self, ver: str = "1.2.3") -> str:
+        return textwrap.dedent(
+            f"""\
+            upstream:
+              repo: https://github.com/example/demo
+              ref: v{ver}
+            variants: [glibc, musl]
+            artifacts:
+              glibc: prebuilds/linux-riscv64/*.glibc.node
+              musl: prebuilds/linux-riscv64/*.musl.node
+            npm_publish:
+              - role: main
+                name: "@demo/demo"
+                version: {ver}
+                dir: .
+                generate_manifest: true
+            """
+        )
+
+    def test_the_test_image_follows_the_variant(self):
+        # A musl artifact has to be tested where its loader lives; the pair is fixed
+        # here, and asserted once more on the host before anything is built.
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        glibc, _ = self.render("demo", "1.2.3", variant="glibc")
+        musl, _ = self.render("demo", "1.2.3", variant="musl")
+        glibc_action = yaml.safe_load(glibc)
+        musl_action = yaml.safe_load(musl)
+        glibc_prepare = glibc_action["runs"]["steps"][0]["run"]
+        musl_prepare = musl_action["runs"]["steps"][0]["run"]
+        self.assertIn('test_image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}}"', glibc_prepare)
+        self.assertIn('test_image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:musl}}"', musl_prepare)
+
+    def test_every_container_run_is_told_which_abi_it_builds(self):
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        rendered, _ = self.render("demo", "1.2.3", variant="musl")
+        action = yaml.safe_load(rendered)
+        runs = [
+            step
+            for step in action["runs"]["steps"]
+            if step.get("name") in ("fetch upstream source", "apply patches", "build", "test")
+        ]
+        # A recipe without patches renders three container steps; the point is that
+        # every one of them carries the ABI, not the count.
+        self.assertEqual(len(runs), 3)
+        for step in runs:
+            self.assertIn("-e RISCV_VARIANT=musl -e RISCV_LIBC=musl", step["run"])
+
+    def test_the_host_asserts_the_runtime_libc(self):
+        # Not a warning: a mismatch is exactly the "green while wrong" case the plan
+        # forbids, so it fails the job.
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        rendered, _ = self.render("demo", "1.2.3", variant="musl")
+        action = yaml.safe_load(rendered)
+        prepare = action["runs"]["steps"][0]["run"]
+        self.assertIn("libc_of_image", prepare)
+        self.assertIn('if [ "$test_libc" != "musl" ]; then', prepare)
+        body = prepare.split('if [ "$test_libc"')[1].split("\nfi\n")[0]
+        self.assertTrue(any(line.strip() == "exit 1" for line in body.splitlines()), body)
+
+    def test_rendering_an_undeclared_variant_is_refused(self):
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        with self.assertRaises(render.RenderError) as caught:
+            self.render("demo", "1.2.3", variant="uclibc")
+        self.assertIn("only runs declared ABIs", str(caught.exception))
+
+    def test_the_default_variant_is_the_first_declared_one(self):
+        self.repo.add_recipe("demo", "1.2.3", stat=self.two_variant_stat())
+        rendered, _ = self.render("demo", "1.2.3")
+        self.assertIn("-e RISCV_VARIANT=glibc -e RISCV_LIBC=glibc", rendered)
+
+    def test_a_musl_only_recipe_renders_musl_by_default(self):
+        stat = self.two_variant_stat().replace("variants: [glibc, musl]", "variants: [musl]")
+        stat = stat.replace("  glibc: prebuilds/linux-riscv64/*.glibc.node\n", "")
+        self.repo.add_recipe("demo", "1.2.3", stat=stat)
+        rendered, _ = self.render("demo", "1.2.3")
+        self.assertIn("-e RISCV_VARIANT=musl -e RISCV_LIBC=musl", rendered)
+
     def test_reuse_guard_skips_fetch_patch_and_build_only(self):
         # A cached tree means the workspace already holds the source and artifact,
         # so exactly the three producing steps are guarded; test must still run
@@ -225,7 +314,7 @@ class RecipeTests(unittest.TestCase):
         self.repo.add_recipe("@demo/pkg", "1.2.3")
         target = rl.find_target(self.repo.packages, "@demo/pkg", "1.2.3")
         self.assertEqual(target.slug_pkg, "demo-pkg")
-        self.assertEqual(target.artifact_name, "demo-pkg-1.2.3-riscv64")
+        self.assertEqual(target.artifact_name, "demo-pkg-1.2.3-riscv64-glibc")
 
     def test_render_produces_valid_composite_action(self):
         self.repo.add_recipe("@demo/pkg", "1.0.0")
@@ -1392,6 +1481,198 @@ class GoldenTests(unittest.TestCase):
                             "change is intended run `python3 tests/regen_golden.py` "
                             f"and review the diff:\n{diff}"
                         )
+
+
+class MirrorWiringTests(unittest.TestCase):
+    """The npm wiring the renderer hands to containers (.dsh/plan.md D43).
+
+    The address of a registry belongs in mirrors.yml, not in a recipe, a template or a
+    generated snippet: a copy in the repository would be the second source of truth that
+    keeps the plan from working after a mirror moves. These tests pin where each value
+    comes out, and - just as important - where it must not appear.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = TempRepo(self.root)
+        self.repo.add_recipe("demo", "1.0.0")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def render(self):
+        return render.render_target(
+            self.repo.packages, "demo", "1.0.0", REAL_TEMPLATE, {}
+        )
+
+    def action(self):
+        rendered, _ = self.render()
+        return yaml.safe_load(rendered), rendered
+
+    def steps(self):
+        return {step.get("name"): step for step in self.action()[0]["runs"]["steps"]}
+
+    def rewrite_mirrors(self, mutate):
+        path = self.root / "mirrors.yml"
+        path.write_text(mutate(path.read_text(encoding="utf-8")), encoding="utf-8")
+
+    def test_every_container_run_that_installs_gets_the_wiring(self):
+        steps = self.steps()
+        wiring = (
+            "-e npm_config_registry=",
+            "-e npm_config_userconfig=/w/.container-home/.npmrc",
+            "-e RUYI_NPM_DEPENDENCIES=",
+            "-e RUYI_NPM_BASELINE=",
+        )
+        for name in ("fetch upstream source", "build", "test"):
+            body = steps[name]["run"]
+            for flag in wiring:
+                self.assertIn(flag, body, f"{name} must be handed {flag}")
+
+    def test_the_npmrc_is_written_before_any_step_runs(self):
+        steps = self.steps()
+        prepare = steps["prepare toolchain"]["run"]
+        self.assertIn('.container-home/.npmrc', prepare)
+        self.assertIn(
+            "registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group",
+            prepare,
+        )
+        # Written by the first step, and every consumer runs after it.
+        first = list(steps)[0]
+        self.assertEqual(first, "prepare toolchain")
+
+    def test_the_npmrc_follows_the_wiring_file(self):
+        # A mirror move is a change to mirrors.yml, never to the template or a recipe.
+        self.rewrite_mirrors(
+            lambda text: text.replace(
+                "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group",
+                "https://mirror.example.com/npm",
+            )
+        )
+        _, rendered = self.action()
+        self.assertIn("registry=https://mirror.example.com/npm", rendered)
+        self.assertNotIn("registry=https://forgestash", rendered)
+
+    def test_the_publish_registry_reaches_the_test_step_only(self):
+        # Where a package is published cannot change the artifact, so it must not enter
+        # the steps the build key hashes (D16); the test step needs it because it renders
+        # the manifest a recipe asserts on (D43-M7).
+        steps = self.steps()
+        self.assertIn("-e RUYI_NPM_PUBLISH=", steps["test"]["run"])
+        for name in ("fetch upstream source", "build"):
+            self.assertNotIn("RUYI_NPM_PUBLISH", steps[name]["run"])
+
+    def test_the_generated_npm_route_reads_the_baseline_from_the_wiring(self):
+        # The npm route fetches upstream's tarball, so it is a baseline consumer. A
+        # literal address would be a copy that stops moving; the variable is required,
+        # so a missing one fails loudly instead of quietly reading the wrong registry.
+        self.repo.add_recipe(
+            "demo",
+            "1.0.0",
+            stat=STAT_TEMPLATE.format(ver="1.0.0", name="@demo/demo")
+            + '\nnpm:\n  name: "@demo/demo"\n  version: 1.0.0\n',
+        )
+        _, scripts = self.render()
+        fetch = scripts["fetch"]
+        self.assertIn("RUYI_NPM_BASELINE", fetch)
+        self.assertNotIn("registry.npmjs.org", fetch)
+        self.assertIn("sha512-*", fetch)  # the checksum guard is still there
+
+    def test_a_pinned_npm_registry_still_renders_as_a_literal(self):
+        # A recipe naming its own registry is pinning a specific release, which is
+        # exactly when a literal belongs in the generated script.
+        self.repo.add_recipe(
+            "demo",
+            "1.0.0",
+            stat=STAT_TEMPLATE.format(ver="1.0.0", name="@demo/demo")
+            + '\nnpm:\n  name: "@demo/demo"\n  version: 1.0.0\n'
+            + "  registry: https://pinned.example.com/npm\n",
+        )
+        _, scripts = self.render()
+        self.assertIn("https://pinned.example.com/npm", scripts["fetch"])
+        self.assertNotIn("RUYI_NPM_BASELINE", scripts["fetch"])
+
+    def test_no_credential_code_without_a_credential(self):
+        _, rendered = self.action()
+        self.assertNotIn("_authToken", rendered)
+
+    def test_a_credential_writes_the_line_npm_expands(self):
+        # npm expands the variable itself, so the file holds the name and the runtime
+        # holds the value - the same shape scripts/auth_function.sh writes for
+        # publishing. The block is executed here rather than pattern-matched, because
+        # what matters is what ends up in the file.
+        self.rewrite_mirrors(
+            lambda text: text.replace(
+                '    auth: none\n    token_env: ""',
+                "    auth: token\n    token_env: NPM_READ_TOKEN",
+            )
+        )
+        action, _ = self.action()
+        prepare = action["runs"]["steps"][0]["run"]
+        start = prepare.index('npmrc="$GITHUB_WORKSPACE/.container-home/.npmrc"')
+        stop = prepare.index('echo "npm dependencies')
+        script = (
+            "set -euo pipefail\n"
+            + f'GITHUB_WORKSPACE="{self.root / "workspace"}"\n'
+            + 'mkdir -p "$GITHUB_WORKSPACE/.container-home"\n'
+            + prepare[start:stop]
+            + '\ncat "$npmrc"\n'
+        )
+        result = subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "NPM_READ_TOKEN": "s3cret"},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.strip().splitlines()
+        self.assertEqual(
+            lines[0],
+            "registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group",
+        )
+        self.assertEqual(
+            lines[1],
+            "//forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group/"
+            ":_authToken=${NPM_READ_TOKEN}",
+        )
+        # And every rendered step is still syntactically valid shell.
+        for step in action["runs"]["steps"]:
+            body = textwrap.dedent(step["run"])
+            checked = subprocess.run(["bash", "-n"], input=body, text=True, capture_output=True)
+            self.assertEqual(checked.returncode, 0, f"{step['name']}: {checked.stderr}")
+
+    def test_a_missing_wiring_file_fails_instead_of_guessing(self):
+        (self.root / "mirrors.yml").unlink()
+        with self.assertRaises(render.RenderError) as raised:
+            self.render()
+        self.assertIn("mirrors.yml", str(raised.exception))
+        self.assertIn("demo@1.0.0", str(raised.exception))
+
+    def test_the_wiring_is_exposed_as_variables(self):
+        # A snippet cannot see the renderer's variables, so the values reach it through
+        # container environment; the template is the one place that spells out the names.
+        target = rl.find_target(self.repo.packages, "demo", "1.0.0")
+        variables, _ = render.build_variables(
+            target,
+            rl.load_stat(target),
+            rl.resolve_layers(self.repo.packages, target),
+            "packages/demo/1.0.0",
+            ".rendered/demo/1.0.0",
+            "action.template.yml",
+            mo.load(self.root),
+        )
+        wiring = mo.load(self.root)
+        self.assertEqual(variables["mirror.npm.dependencies"], wiring.npm.dependencies)
+        self.assertEqual(variables["mirror.npm.baseline"], wiring.npm.baseline)
+        self.assertEqual(variables["mirror.npm.userconfig"], "/w/.container-home/.npmrc")
+        # No credential is declared by default, so the template's credential block is
+        # dropped entirely rather than rendering an empty line.
+        self.assertFalse(variables["mirror.npm.credential"])
+        self.assertEqual(
+            variables["npm.publish.registry"],
+            "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+        )
 
 
 class RepoIntegrationTests(unittest.TestCase):

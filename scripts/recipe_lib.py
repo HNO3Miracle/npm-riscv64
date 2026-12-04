@@ -57,6 +57,63 @@ DEFAULT_PUBLISH_KIND = "source-tree"
 MANIFEST_SHAPES = ("generated", "upstream", "template")
 
 
+#: The C libraries a recipe can build against, in the fixed order everything else uses:
+#: matrix order, `arch` lists, the markdown table and the diff a pull request shows.
+#: Adding one ABI must not shuffle the others (.dsh/plan.md D43, V1).
+VARIANTS = ("glibc", "musl")
+DEFAULT_VARIANT = "glibc"
+
+
+def variants_of(stat: dict) -> list[str]:
+    """The ABIs this recipe builds, in fixed order; an absent field means glibc only.
+
+    ``variants`` is a declaration, not a hint: the matrix, the artifact names, the test
+    image and the hardware dispatch are all derived from it, so a recipe that builds
+    musl but does not say so gets caught by the checks below instead of silently
+    shipping one ABI.
+    """
+    raw = stat.get("variants")
+    declared: list[str] = []
+    if isinstance(raw, (list, tuple)):
+        declared = [str(entry).strip().lower() for entry in raw]
+    elif isinstance(raw, str):
+        declared = [raw.strip().lower()]
+    present = {entry for entry in declared if entry in VARIANTS}
+    return [variant for variant in VARIANTS if variant in present] or [DEFAULT_VARIANT]
+
+
+def artifacts_globs(stat: dict) -> dict[str, str]:
+    """``{variant: glob}``, accepting both shapes of ``artifacts:``.
+
+    ``artifacts: {path: ...}`` is the old spelling and means glibc; a mapping keyed by
+    variant exists because one version can now produce one binary per ABI, and the two
+    are not in the same place (node-gyp-build tags file names, napi-rs uses one
+    directory per target).
+    """
+    raw = stat.get("artifacts") or {}
+    if not isinstance(raw, dict):
+        return {}
+    path = raw.get("path")
+    if isinstance(path, str) and path.strip():
+        return {DEFAULT_VARIANT: path.strip()}
+    return {
+        str(key).strip().lower(): str(value).strip()
+        for key, value in raw.items()
+        if isinstance(value, str) and value.strip()
+    }
+
+
+def artifact_glob(stat: dict, variant: str = DEFAULT_VARIANT) -> str:
+    """The glob of one variant's artifact (empty when the recipe does not declare one)."""
+    globs = artifacts_globs(stat)
+    if variant in globs:
+        return globs[variant]
+    # A single-variant recipe may keep the old one-glob form whatever it is called.
+    if len(globs) == 1:
+        return next(iter(globs.values()))
+    return ""
+
+
 def publish_kind(entry: dict) -> str:
     """How the package to publish is produced.
 
@@ -137,6 +194,9 @@ class Target:
     ver: str
     path: Path
     mode: str = "build"
+    #: Which C library this entry builds against. One recipe directory, one binary per
+    #: declared ABI: the matrix entry - not the directory - is what a job builds.
+    variant: str = DEFAULT_VARIANT
 
     @property
     def slug_pkg(self) -> str:
@@ -149,10 +209,27 @@ class Target:
 
     @property
     def artifact_name(self) -> str:
+        """The CI artifact name, variant included: two ABIs are two artifacts.
+
+        The npm package name is not touched by this - it is upstream's, and a glibc
+        build and a musl build of bufferutil are the same published package plus one
+        more file (D43/V6). This name is ours, so it can say which ABI it holds.
+        """
+        return f"{self.slug_pkg}-{self.slug_ver}-riscv64-{self.variant}"
+
+    @property
+    def recipe_artifact_name(self) -> str:
+        """The CI artifact name of the *recipe*: what the publish job collects."""
         return f"{self.slug_pkg}-{self.slug_ver}-riscv64"
 
     @property
     def ident(self) -> str:
+        if self.variant == DEFAULT_VARIANT:
+            return f"{self.pkg}@{self.ver}"
+        return f"{self.pkg}@{self.ver} [{self.variant}]"
+
+    @property
+    def recipe_ident(self) -> str:
         return f"{self.pkg}@{self.ver}"
 
 
@@ -225,6 +302,37 @@ def enumerate_targets(root: Path) -> list[Target]:
         for ver in versions_of(root, pkg):
             targets.append(Target(pkg=pkg, ver=ver, path=pkg_dir / ver))
     return targets
+
+
+def variant_targets(root: Path, base: Iterable[Target] | None = None) -> list[Target]:
+    """One ``Target`` per (recipe, declared ABI) - the build matrix.
+
+    ``enumerate_targets`` stays directory-level on purpose: it is the set of recipes,
+    which is what change detection, the snapshot generator and the checks want. The
+    matrix is a different set - a two-ABI recipe is two jobs - and it needs ``.stat``
+    to know the difference, so it is built here.
+
+    A recipe whose ``.stat`` cannot be read is returned as its default variant: change
+    detection must report a broken recipe, not crash on it.
+    """
+    out: list[Target] = []
+    for target in base if base is not None else enumerate_targets(root):
+        try:
+            stat = load_stat(target)
+        except RecipeError:
+            out.append(target)
+            continue
+        for variant in variants_of(stat):
+            out.append(
+                Target(
+                    pkg=target.pkg,
+                    ver=target.ver,
+                    path=target.path,
+                    mode=target.mode,
+                    variant=variant,
+                )
+            )
+    return out
 
 
 def find_target(root: Path, pkg: str, ver: str) -> Target:
@@ -326,8 +434,7 @@ def validate_stat(target: Target, stat: dict) -> list[str]:
         if not npm_src.get("version"):
             problems.append("npm.version is required")
 
-    if not artifacts.get("path"):
-        problems.append("artifacts.path is required (glob of the built artifact)")
+    problems.extend(_validate_artifacts(stat, artifacts))
 
     raw_toolchain = stat.get("toolchain")
     if raw_toolchain is not None and str(raw_toolchain).strip().lower() not in TOOLCHAIN_KINDS:
@@ -344,12 +451,212 @@ def validate_stat(target: Target, stat: dict) -> list[str]:
         problems.extend(_validate_publish_entries(target, publish))
 
     problems.extend(_validate_upstream_increments(target, stat.get("upstream_increments")))
-    problems.extend(validate_physical(target, stat.get("physical")))
+    problems.extend(
+        validate_physical(target, stat.get("physical"), variants=variants_of(stat))
+    )
+    problems.extend(validate_variants(target, stat, problems=[]))
 
     return problems
 
 
-def validate_physical(target: Target, physical) -> list[str]:
+def _validate_artifacts(stat: dict, artifacts) -> list[str]:
+    """Rules for ``artifacts:`` in both of its shapes (D43 §5.7).
+
+    The shape decides where a built artifact is picked up, so a recipe that declares
+    two ABIs but one glob would have the second variant's job upload the first variant's
+    file - or nothing.
+    """
+    problems: list[str] = []
+    if not isinstance(artifacts, dict):
+        return ["artifacts must be a mapping (path: for one ABI, or one entry per variant)"]
+
+    declared = variants_of(stat)
+    legacy = isinstance(artifacts.get("path"), str) and bool(artifacts["path"].strip())
+    per_variant = {str(k).strip().lower(): v for k, v in artifacts.items() if k != "path"}
+
+    if legacy and per_variant:
+        problems.append(
+            "artifacts must use either path: (one ABI) or one entry per variant, not both"
+        )
+    if not legacy and not per_variant:
+        problems.append(
+            "artifacts is required: artifacts.path for one ABI, or one glob per variant "
+            "(otherwise nothing gets picked up after the build)"
+        )
+        return problems
+    if legacy and len(declared) > 1:
+        problems.append(
+            f"artifacts.path covers one ABI, but variants declares {declared}: "
+            "give each variant its own glob"
+        )
+
+    for variant in sorted(per_variant):
+        if variant not in VARIANTS:
+            problems.append(
+                f"artifacts.{variant} is not a supported ABI; use one of {VARIANTS}"
+            )
+        elif variant not in declared:
+            problems.append(
+                f"artifacts.{variant} declares an ABI that variants does not list "
+                f"({declared}): the matrix would never build it"
+            )
+        value = per_variant[variant]
+        if not isinstance(value, str) or not value.strip():
+            problems.append(f"artifacts.{variant} must be a non-empty glob")
+        else:
+            other = [
+                name
+                for name in VARIANTS
+                if name != variant and _names_abi(value, name)
+            ]
+            if other:
+                problems.append(
+                    f"artifacts.{variant} '{value}' names the {other[0]} ABI: "
+                    "each variant's glob must select its own files"
+                )
+
+    for variant in declared:
+        if variant not in per_variant and not legacy:
+            problems.append(
+                f"variants declares {variant} but artifacts has no glob for it "
+                "(that job would upload nothing)"
+            )
+    return problems
+
+
+def physical_variants_of(stat: dict, variants: list[str] | None = None) -> list[str]:
+    """The ABIs a hardware run can verify: ``physical.variants``, or all of them.
+
+    One hardware runner is one runtime - a glibc box cannot execute a musl binary - so a
+    recipe whose package carries two prebuilds can only *verify* the one its runner
+    provides. What it can still assert about the other ABI's file is presence and
+    architecture (the recipe's own verify step does that); execution is out of scope, and
+    saying so is the point of this list (D43, stage 6).
+    """
+    declared = variants if variants is not None else variants_of(stat)
+    physical = stat.get("physical")
+    if not isinstance(physical, dict):
+        return list(declared)
+    scoped = physical.get("variants")
+    if not isinstance(scoped, list) or not scoped:
+        return list(declared)
+    wanted = {str(item).strip().lower() for item in scoped}
+    return [variant for variant in declared if variant in wanted]
+
+
+def _names_abi(path: str, variant: str) -> bool:
+    """Whether a path or glob carries an ABI tag for ``variant``.
+
+    node-gyp-build spells libc as a file-name tag (``pkg.glibc.node``) and napi-rs as a
+    triple suffix (``...-riscv64-gnu.node``), so both spellings are recognised. The
+    directory form (``linux-riscv64-musl/``) is recognised too, because it is the shape
+    a recipe author is most likely to try by hand - and it is exactly the one
+    node-gyp-build ignores (measured 2026-12-02).
+    """
+    import re
+
+    text = path.strip().lower()
+    tags = ("glibc", "gnu") if variant == "glibc" else ("musl",)
+    return any(
+        re.search(rf"(?:^|[._/-]){tag}(?:[._/-]|$)", text) is not None for tag in tags
+    )
+
+
+def validate_variants(target: Target, stat: dict, problems: list[str]) -> list[str]:
+    """Rules for ``variants`` and everything that has to agree with it (D43 §5.7).
+
+    Each rule here prevents a specific way of shipping half the support: a matrix that
+    builds an ABI nothing publishes, a published platform package a wrapper does not
+    reference, a hardware run that claims an ABI the recipe cannot produce.
+    """
+    raw = stat.get("variants")
+    if raw is not None:
+        if isinstance(raw, str):
+            problems.append("variants must be a list, not a string (write ['glibc'])")
+        elif not isinstance(raw, (list, tuple)):
+            problems.append("variants must be a list of ABI names")
+        else:
+            values = [str(entry).strip().lower() for entry in raw]
+            if not values:
+                problems.append("variants must not be empty (omit the field for glibc)")
+            unknown = [value for value in values if value not in VARIANTS]
+            if unknown:
+                problems.append(
+                    f"variants {unknown} are not supported; use values from {VARIANTS}"
+                )
+            repeated = [value for value in set(values) if values.count(value) > 1]
+            if repeated:
+                problems.append(f"variants repeats {sorted(repeated)}")
+            ordered = [value for value in VARIANTS if value in values]
+            if values != ordered:
+                problems.append(
+                    f"variants {values} is not in the fixed order {list(VARIANTS)}"
+                )
+
+    declared = variants_of(stat)
+
+    # Every publish target that carries a libc must agree with the declaration, and a
+    # target carries one libc - a platform package is one ABI by definition.
+    for index, entry in enumerate(stat.get("npm_publish") or []):
+        if not isinstance(entry, dict):
+            continue
+        where = f"npm_publish[{index}]"
+        libc = entry.get("libc")
+        if libc is None:
+            continue
+        if isinstance(libc, (list, tuple)):
+            problems.append(
+                f"{where}.libc must be a single ABI, not a list "
+                "(two ABIs are two publish targets)"
+            )
+            continue
+        value = str(libc).strip().lower()
+        if value not in VARIANTS:
+            problems.append(f"{where}.libc '{libc}' is not a supported ABI; use one of {VARIANTS}")
+        elif value not in declared:
+            problems.append(
+                f"{where}.libc '{value}' is not in variants {declared}"
+            )
+
+    # A platform package a wrapper points at has to exist, or a consumer's install
+    # silently skips the optional dependency and the package looks broken instead.
+    published = {
+        str(entry.get("name"))
+        for entry in (stat.get("npm_publish") or [])
+        if isinstance(entry, dict) and entry.get("name")
+    }
+    for index, entry in enumerate(stat.get("npm_publish") or []):
+        if not isinstance(entry, dict):
+            continue
+        for dep in entry.get("optional_dependencies") or []:
+            dep_name = str(dep)
+            if "riscv64" in dep_name.lower() and dep_name not in published:
+                problems.append(
+                    f"npm_publish[{index}].optional_dependencies references '{dep_name}', "
+                    "which this recipe does not publish (a wrapper must not point at a "
+                    "platform package that does not exist)"
+                )
+
+    # Overlays are directories, and a directory cannot be per-ABI: node-gyp-build reads
+    # libc from the file name inside a shared directory, so an overlay that carries an
+    # ABI suffix would put the two builds in two places nobody loads.
+    for index, entry in enumerate(stat.get("npm_publish") or []):
+        if not isinstance(entry, dict):
+            continue
+        for name in entry.get("overlay") or []:
+            text = str(name)
+            if any(_names_abi(text, variant) for variant in VARIANTS) and any(
+                sep in text for sep in ("-musl", "-gnu", ".musl", ".glibc")
+            ):
+                problems.append(
+                    f"npm_publish[{index}].overlay '{text}' carries an ABI tag; "
+                    "variants share one directory and are told apart by file names"
+                )
+
+    return problems
+
+
+def validate_physical(target: Target, physical, variants: list[str] | None = None) -> list[str]:
     """Rules for the optional ``physical:`` section (hardware verification, D41).
 
     The section says where a hardware run installs from, not what it publishes, so it
@@ -391,6 +698,32 @@ def validate_physical(target: Target, physical) -> list[str]:
         problems.append(
             f"physical.source '{source}' is not supported; use one of {PHYSICAL_SOURCES}"
         )
+
+    # A hardware run can only verify an ABI the recipe produces (D43/V5). Listing an
+    # ABI here that nothing builds would report "untested" forever, or worse, claim a
+    # verification of something that was never built.
+    declared = variants or [DEFAULT_VARIANT]
+    raw = physical.get("variants")
+    if raw is not None:
+        if not isinstance(raw, (list, tuple)) or not raw:
+            problems.append(
+                "physical.variants must be a non-empty list of ABI names "
+                f"(omit the field to verify {declared})"
+            )
+        else:
+            values = [str(entry).strip().lower() for entry in raw]
+            unknown = [value for value in values if value not in VARIANTS]
+            if unknown:
+                problems.append(
+                    f"physical.variants {unknown} are not supported; use values from {VARIANTS}"
+                )
+            else:
+                extra = [value for value in values if value not in declared]
+                if extra:
+                    problems.append(
+                        f"physical.variants {extra} must be a subset of variants {declared}: "
+                        "a hardware run cannot verify an ABI this recipe does not build"
+                    )
 
     return problems
 

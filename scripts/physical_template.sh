@@ -30,6 +30,12 @@ export PHYSICAL_SOURCE="${PHYSICAL_SOURCE:-@@SOURCE@@}"
 export PHYSICAL_EXPECTED_INTEGRITY="${PHYSICAL_EXPECTED_INTEGRITY:-}"
 export PHYSICAL_TARBALL="${PHYSICAL_TARBALL:-}"
 
+# Which ABIs this recipe asks a hardware run to verify, and which it leaves unverified
+# (D43, stage 6). Both are rendered from .stat, so a recipe that ships two prebuilds and
+# scopes verification to one is explicit rather than ambiguous.
+export PHYSICAL_VARIANTS="${PHYSICAL_VARIANTS:-@@PHYSICAL_VARIANTS@@}"
+export PHYSICAL_UNVERIFIED_VARIANTS="${PHYSICAL_UNVERIFIED_VARIANTS:-@@PHYSICAL_UNVERIFIED@@}"
+
 MIN_FREE_MB="${PHYSICAL_MIN_FREE_MB:-5000}"
 STARTED_AT="$(date +%s)"
 
@@ -116,7 +122,7 @@ physical_check() { # name result detail
 # degraded check is still a check - it passes, and says so in the report so the
 # environment can be fixed rather than the result being silently weaker.
 physical_elf() { # path
-  local path="$1" out
+  local path="$1" out=""
   if [ ! -f "$path" ]; then
     physical_check elf fail "no such file: $path"
     return 1
@@ -187,7 +193,7 @@ finish() { # exit code (default 0)
     14) verdict="execute" ;;
     *) verdict="failed:$code" ;;
   esac
-  local ended_at elapsed
+  local ended_at="" elapsed=""
   ended_at="$(date +%s)"
   elapsed=$((ended_at - STARTED_AT))
   if PHYSICAL_REPORT_FILE="$REPORT" PHYSICAL_VERDICT="$verdict" \
@@ -217,11 +223,16 @@ finish() { # exit code (default 0)
          elf_check: facts.elf_check || "",
          host: {
            uname_m: facts.uname_m || "",
+           libc: facts.libc || "",
            model: facts.model || "",
            isa: facts.isa || "",
            glibc: facts.glibc || "",
            node: facts.node || "",
            npm: facts.npm || "",
+         },
+         variants: {
+           verified: (env.PHYSICAL_VARIANTS || "").split(" ").filter(Boolean),
+           unverified: (env.PHYSICAL_UNVERIFIED_VARIANTS || "").split(" ").filter(Boolean),
          },
          checks,
          duration_s: Number(env.PHYSICAL_ELAPSED),
@@ -234,7 +245,9 @@ finish() { # exit code (default 0)
     code=1
   fi
   # A human-readable line for the log and the step summary.
-  if [ "$verdict" = "ok" ]; then
+  if [ -n "${PHYSICAL_UNVERIFIED_VARIANTS:-}" ] && [ "$verdict" = "ok" ]; then
+    log "verdict=ok $IDENT for ${PHYSICAL_VARIANTS:-} (not verified: ${PHYSICAL_UNVERIFIED_VARIANTS})"
+  elif [ "$verdict" = "ok" ]; then
     log "verdict=ok $IDENT"
   else
     log "verdict=$verdict $IDENT (see $REPORT)"
@@ -253,7 +266,29 @@ environment_gate() {
     fi
   fi
 
-  local node_version
+  # One runner is one runtime: it can execute the ABI whose libc it provides, and no
+  # other. Which ABI that is comes from the host, not from the recipe - and a recipe
+  # that asks for an ABI this runner cannot run is an environment problem, reported as
+  # such, not a broken artifact.
+  local host_libc="glibc"
+  if [ -e /lib/ld-musl-riscv64.so.1 ] || [ -e /lib/ld-musl-"$arch".so.1 ]; then
+    host_libc="musl"
+  fi
+  physical_fact libc "$host_libc"
+  local wanted="${PHYSICAL_VARIANTS:-}"
+  if [ -n "$wanted" ]; then
+    case " $wanted " in
+      *" $host_libc "*) ;;
+      *) fail_env "this runner provides $host_libc, but the recipe asks a hardware run to verify:" \
+           "'$wanted'. One runner cannot execute another ABI's binary - use a runner for that" \
+           "libc, or scope physical.variants to what this machine can actually run" ;;
+    esac
+  fi
+  if [ -n "${PHYSICAL_UNVERIFIED_VARIANTS:-}" ]; then
+    log "not verified here: ${PHYSICAL_UNVERIFIED_VARIANTS} (this runner is $host_libc)"
+  fi
+
+  local node_version=""
   node_version="$({ node -v 2>/dev/null || true; })"
   [ -n "$node_version" ] || fail_env \
     "node is not installed on this runner. Install node >= 20 once, e.g.:" \
@@ -267,7 +302,7 @@ environment_gate() {
     fail_env "node $node_version is too old: the hardware run requires >= 20, because a green" \
       "light on an older runtime is not the green light a user gets. Upgrade node once on this host"
   fi
-  local npm_version
+  local npm_version=""
   npm_version="$(npm -v 2>/dev/null || true)"
 
   physical_fact node "$node_version"
@@ -278,7 +313,7 @@ environment_gate() {
   # SIGPIPE (141) - which would be reported as a broken artifact rather than a broken
   # idiom. Different architectures name the fields differently, so both spellings are
   # tried; riscv64 has `isa`, x86 has `model name`.
-  local model isa
+  local model="" isa=""
   if [ -r /proc/cpuinfo ]; then
     isa="$(cpuinfo_field 'isa')"
   fi
@@ -330,7 +365,7 @@ main() {
     if [ ! -f "$PHYSICAL_PLAN" ]; then
       fail_env "PHYSICAL_PLAN is set but missing: $PHYSICAL_PLAN"
     fi
-    local planned
+    local planned=""
     planned="$(node -e '
       const fs = require("node:fs");
       const plan = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -365,7 +400,7 @@ main() {
     # the workflow's business (PHYSICAL_TARBALL_DIR), so the two are joined here.
     if [ "$PHYSICAL_FALLBACK" = "true" ] && [ -z "$PHYSICAL_TARBALL" ] &&
        [ -n "${PHYSICAL_TARBALL_DIR:-}" ]; then
-      local planned_tarball
+      local planned_tarball=""
       planned_tarball="$(node -e '
         const fs = require("node:fs");
         const plan = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));

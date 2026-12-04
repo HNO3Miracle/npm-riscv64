@@ -34,6 +34,10 @@ Rules:
   `packages/@scope/name/1.2.3` for a scoped one (two path segments). The path is the
   identity of the recipe, so it never carries a registry or a re-brand - that is what
   `npm_publish[].name` is for.
+* One version directory is one **release**, not necessarily one binary: a recipe
+  that declares `variants: [glibc, musl]` builds and tests the same release twice,
+  once per C library, and publishes one package that carries both files (§13 of
+  D43). The directory still holds one `.stat`, one `commands/` and one `patches/`.
 * Every directory inside a package - except `common` - is a **version** and must
   contain `.stat`. The set of version directories *is* the set of buildable
   recipes; a version directory without `.stat` is an error, not a draft.
@@ -67,8 +71,30 @@ npm:
 #            the target CPU
 toolchain: native        # native | cross
 
+# How many C libraries this version builds, in fixed order (D43). Omitted = [glibc].
+# Declaring two ABIs means two matrix jobs, two CI artifacts, two test images - and
+# one published package that carries both files.
+variants: [glibc]        # glibc | musl
+
+# The built artifact(s), relative to the source root. Two shapes:
+#   path: <glob>            - one ABI (the old form, still valid)
+#   glibc: / musl: <glob>   - one glob per declared variant
+# node-gyp-build expresses libc as a *file name* tag inside one directory
+# (pkg.glibc.node / pkg.musl.node); napi-rs uses one directory per target. A
+# `prebuilds/linux-riscv64-musl/` directory is ignored by node-gyp-build (measured).
 artifacts:
-  path: prebuilds/linux-riscv64/*.node    # glob, relative to the source root
+  path: prebuilds/linux-riscv64/*.node
+# ...and the two-ABI form, which is what all three recipes here use. The globs must
+# tell the ABIs apart, or a variant job would claim the other one's artifact:
+#   variants: [glibc, musl]
+#   artifacts:
+#     glibc: prebuilds/linux-riscv64/*.glibc.node
+#     musl: prebuilds/linux-riscv64/*.musl.node
+#
+# rolldown publishes two platform packages instead, so each ABI has its own directory
+# (`out/binding-glibc`, `out/binding-musl`) - a publish packs its directory wholesale,
+# and after the publish job merges both trees a shared directory would ship both
+# binaries inside both packages.
 
 npm_publish:
   - role: main           # main | binary | binding
@@ -112,6 +138,10 @@ npm_publish:
 # recipe without this section is verified only inside the emulated container.
 physical:
   registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  # which ABIs the hardware run verifies; default = every declared variant. A subset
+  # is allowed (one runner provides one C library) and the rest is reported as *not
+  # verified* - never folded into a pass (§12.3b).
+  variants: [glibc]
   # none (default, an open group) | token | basic - independent of npm_publish auth:
   # publishing uses a credential, reading a group repository need not.
   auth: none
@@ -146,6 +176,13 @@ Validation (the renderer refuses to build otherwise):
 | `upstream_increments[].patch` must live under `upstream/` and declare `touches` and `pr` | see §11 - those files are pull requests, not build inputs |
 | a `requires` entry must name another `npm_publish` entry of the same recipe, at the same version | a renamed dependency must not be silently accepted |
 | `toolchain` must be `native` or `cross` | the action only knows how to run those two build models |
+| `variants` must be a non-empty list of `glibc`/`musl`, in that fixed order, without duplicates | the list drives the matrix, the artifact names and the test image; a flip in order would rewrite every downstream name |
+| `artifacts` must use exactly one of the two shapes, and every declared variant needs its own glob | a job without a glob runs green and uploads nothing |
+| a variant's glob must not select another variant's files | the musl job would upload the glibc binary and look successful |
+| `npm_publish[].libc` is one ABI and must be declared in `variants` | a platform package is one ABI; two ABIs are two packages |
+| `overlay` paths must not carry an ABI tag | overlays are directories, and node-gyp-build tells ABIs apart by file name inside one directory |
+| `optional_dependencies` must name a platform package this recipe publishes | a wrapper pointing at a package that does not exist looks broken to a consumer |
+| `physical.variants` must be a subset of `variants` | a hardware run cannot verify an ABI the recipe does not build |
 | `physical.registry` is required and must be an http(s) URL | a hardware run installs from a registry a consumer can read, which need not be the one the recipe publishes to |
 | `physical.auth` must be `none`, `token` or `basic`, and `token`/`basic` need `physical.token_env` | the credential is read from an environment variable, never written into a recipe |
 | `physical.source` must be `registry` or `tarball` | two ways to get the bytes, nothing else |
@@ -171,6 +208,10 @@ Seven fixed names: `fetch`, `patch`, `build`, `test`, `publish`, `install`, `ver
   It runs either inside the riscv64 container (fetch/patch/build/test), on the
   runner (publish), or on the hardware runner (install/verify), with the working
   directory as described in §7.
+* A snippet that has to name the ABI reads `RISCV_VARIANT` / `RISCV_LIBC` from the
+  environment - both are set for every container run. It must **not** derive the libc
+  from a path: node-gyp-build and napi-rs disagree about where that spelling lives,
+  and a guess that is wrong is silent (§2 `artifacts`, D43/V9).
 
 ## 4. Merging `common` and `patches`
 
@@ -422,12 +463,29 @@ today; the publish step reads what it needs on the runner.
 The toolchain adds its own variables, so a recipe never has to spell out where
 the steps run:
 
-| Variable | native | cross |
-| --- | --- | --- |
-| `job.toolchain`, `job.cross` | `native`, false | `cross`, true |
-| `build.platform`, `build.image`, `build.dockerfile` | `linux/riscv64`, `npm-riscv64/toolchain:riscv64`, `docker/riscv64-toolchain.Dockerfile` | `linux/amd64`, `npm-riscv64/toolchain:cross`, `docker/riscv64-cross.Dockerfile` |
-| `test.platform`, `test.image` | `linux/riscv64`, the riscv64 image | `linux/riscv64`, the riscv64 image |
-| `riscv.triple` | `riscv64gc-unknown-linux-gnu` (passed to the build step only for cross) | same |
+The image pair is chosen by **(toolchain, ABI)**, not by toolchain alone: a glibc
+toolchain cannot produce a musl binary, and the images are different images.
+
+| Variable | native glibc | native musl | cross glibc | cross musl |
+| --- | --- | --- | --- | --- |
+| `job.toolchain`, `job.cross` | `native`, false | `native`, false | `cross`, true | `cross`, true |
+| `target.variant`, `target.libc` | `glibc` | `musl` | `glibc` | `musl` |
+| `build.platform` | `linux/riscv64` | `linux/riscv64` | `linux/amd64` | `linux/amd64` |
+| `build.image` | `toolchain:riscv64` | `toolchain:musl` | `toolchain:cross` | `toolchain:cross-musl` |
+| `build.dockerfile` | `docker/riscv64-toolchain.Dockerfile` | `docker/riscv64-musl.Dockerfile` | `docker/riscv64-cross.Dockerfile` | `docker/riscv64-cross.Dockerfile` |
+| `test.platform`, `test.image` | `linux/riscv64`, `toolchain:riscv64` | `linux/riscv64`, `toolchain:musl` | `linux/riscv64`, `toolchain:riscv64` | `linux/riscv64`, `toolchain:musl` |
+| `riscv.triple` | `riscv64gc-unknown-linux-gnu` | `riscv64gc-unknown-linux-gnu` | `…-gnu` (build step) | `…-musl` |
+
+(`npm-riscv64/` is the image prefix; `RISCV_IMAGE` / `RISCV_TEST_IMAGE` override the
+build and test image at run time, and `RISCV_MUSL_IMAGE` / `RISCV_MUSL_CROSS_IMAGE`
+name the musl pair in `build.yml`.)
+
+The **test image is the runtime of the ABI being built**, and the action asserts it
+on the host before anything is built: it runs
+`test -e /lib/ld-musl-riscv64.so.1 || test -e /etc/alpine-release` in the test image
+and fails the job when the answer is not the variant. A musl binary tested in a glibc
+container does not fail with a clear message - it fails inside the recipe, or passes
+by accident. There is no "best effort" here (D43/V5).
 
 Two images can therefore be involved in one job: `RISCV_IMAGE` is the build image
 and `RISCV_TEST_IMAGE` the test image (unset ⇒ the same image). The cross image is
@@ -523,7 +581,39 @@ compares the base commit's own `scripts/build_key.py` when that revision shipped
 renders the base tree instead. Whenever the comparison is impossible - no base commit,
 unreadable recipe, unusable checkout - every candidate is kept.
 
-`scripts/**` also keeps the renderer self-check (`--check-all`) running.
+`scripts/**` also keeps the renderer self-check (`--check-all`) running, plus the
+`check_mirrors` lint (§13).
+
+Detection works per **recipe**; the matrix then expands to one entry per declared ABI
+(§2 `variants`). A recipe is kept when any of its ABIs drifted, and then every variant is
+rebuilt - the build steps are shared, so the narrowing is not split per ABI (D43/V8).
+
+### 8.1 Publishing is its own job
+
+A published package is one package: `bufferutil@4.2.0` carries the glibc prebuild and the
+musl prebuild in one tarball, and rolldown's wrapper lists both platform packages. Two
+variant jobs each hold half of that, so delivery happens in a separate job that runs
+after every variant of a recipe, collects each variant's build tree, and publishes once
+(D43/A1):
+
+```
+detect → build (pkg@ver [glibc])  ↘
+       → build (pkg@ver [musl])   → publish (pkg@ver)  → one action run, one registry write
+```
+
+* the build job never publishes; it uploads its artifact *and* its tree, cache hit or not
+  (the publish job needs this run's copy);
+* the publish job matches the trees by prefix (`<pkg>-<ver>-riscv64-tree-*`), because the
+  full names carry a build key that includes the image id, which the publish job does not
+  have;
+* before publishing it runs `scripts/assert_variants.py`, which checks that the assembled
+  tree matches what `.stat` declares - one glob per variant, each matching at least one
+  file. A job that arrived with an empty glob is green everywhere else, and the package
+  it would publish is silently missing half its support;
+* the publish-only action skips resolving and pulling images: nothing runs in a container.
+
+A `publish`-mode target (§9.1) is restored and re-packed in the build job and delivered
+from there; it is not built or tested again.
 
 ## 9. Build cache
 
@@ -589,9 +679,10 @@ the publish side has nothing to deliver and builds nothing. `workflow_dispatch` 
 `republish: true` makes *every* recipe a `publish` target - the lever for rolling out a
 delivery fix without touching a recipe.
 
-The action takes `publish_only: true` for those targets: fetch, patch, build and test
-are skipped, and a guard step fails before publishing when `reuse` is not `true`, because
-delivering a tree that was never restored would ship an empty or stale package. The
+The publish job runs the action with `publish_only: true` for those targets: fetch,
+patch, build and test are skipped, and a guard step fails before publishing when `reuse`
+is not `true`, because delivering a tree that was never restored would ship an empty or
+stale package. The
 local runner reproduces both paths:
 
 ```bash
@@ -612,6 +703,7 @@ python3 tests/run_action_locally.py --pkg bufferutil --ver 4.2.0 \
 | L2 (delivered) | `python3 tests/verify_published.py <pkg> <ver> [--shape …]` | the bytes a registry serves compared with upstream's: file by file, manifest field by field |
 | L2 (hardware) | `python3 tests/rehearse_physical.py --pkg <pkg> --ver <ver> --registry <url> [--token-env-file <file>]` | the hardware path end to end: publish, install from a registry, digest check, execute - everything except the silicon (§12.6) |
 | patches | `python3 scripts/check_patches.py [--network]` | `upstream/*.patch` are real diffs, declared, free of this repository's traces, and still apply |
+| registry | `python3 scripts/check_registry_holes.py --package <name> [--verify]` | versions the registry serves without a `dist.integrity` (its fingerprint for a repacked tarball), the `dist-tags` that point at one (npm takes `latest` before it sorts versions, so this decides what a range install gets), and with `--verify` the files those copies are missing. Needs network; run it against the group when an install breaks on a missing file rather than a missing package. Exit status 1 means "something to repair in the registry" |
 
 L1 and L2 need docker. L1 uses the toolchain images: `--image` (or `RISCV_IMAGE`)
 is the build image and `--test-image` (or `RISCV_TEST_IMAGE`) the test image, so a
@@ -622,6 +714,26 @@ RISCV_IMAGE=npm-riscv64/toolchain:cross \
 RISCV_TEST_IMAGE=npm-riscv64/toolchain:riscv64 \
 python3 tests/run_action_locally.py --pkg rolldown --ver 1.3.3
 ```
+
+For the musl ABI: `--image npm-riscv64/toolchain:cross-musl` (or `:musl` for a native
+recipe) with `--test-image npm-riscv64/toolchain:musl`, plus `--variant musl` so the
+action is rendered for that ABI - it refuses a pair whose libc does not match.
+
+Building `:cross-musl` is the only image build that reaches outside Debian and Rust: it
+downloads the riscv64 musl cross toolchain from `musl.cc`, verifies its sha256 and
+refuses to finish if the toolchain links glibc. `MUSL_CROSS_URL` / `MUSL_CROSS_SHA256`
+are build args, so a runner that cannot reach that host needs
+
+```bash
+docker buildx build --platform linux/amd64 -f docker/riscv64-cross.Dockerfile \
+    --build-arg MUSL_CROSS=1 \
+    --build-arg MUSL_CROSS_URL=<a mirror of riscv64-linux-musl-cross.tgz> \
+    --build-arg MUSL_CROSS_SHA256=<its sha256> \
+    --tag <image>:cross-musl --push .
+```
+
+rather than an edit to the Dockerfile. curl's exit code 28 is "could not connect",
+which is about the network path, not about a missing file.
 
 It takes a local image when one exists and otherwise pulls it. In CI the image is published once
 by the `toolchain-image` workflow and pulled per run - building it per run costs
@@ -763,6 +875,8 @@ thing that makes the run green. The contract it gets from the wrapper:
 | `PHYSICAL_SOURCE` | `registry` or `tarball` |
 | `PHYSICAL_TARBALL` | the fallback tarball, when one was used |
 | `PHYSICAL_EXPECTED_INTEGRITY` | the digest the pipeline published |
+| `PHYSICAL_VARIANTS` | the ABIs this recipe asks a hardware run to verify (`physical.variants`, default: all declared) |
+| `PHYSICAL_UNVERIFIED_VARIANTS` | the declared ABIs that this run will **not** verify, because no runner for their C library is involved |
 
 and the collectors it writes with, which are exported functions:
 
@@ -773,6 +887,24 @@ and the collectors it writes with, which are exported functions:
   precisely; when `file` is not installed the ELF header is read instead (`e_machine
   243`) and the report carries `elf_check: elf-header(degraded)` plus a note, because
   a weaker check must not look like the same check.
+
+### 12.3b One runner, one runtime
+
+A hardware runner provides exactly one C library, so it can execute the ABI whose libc
+it has and no other. With `variants: [glibc, musl]` in one package, a glibc box verifies
+the glibc half; the musl half is **not verified there**, and the run says so:
+
+* the wrapper reads the host's libc (`/lib/ld-musl-riscv64.so.1` presence) and fails as
+  **`environment`** (10) when `physical.variants` asks for an ABI this machine cannot
+  run. That is the runner's problem, not the artifact's, and the exit code says so;
+* the report carries `variants.verified` and `variants.unverified`, and the log line
+  reads `verdict=ok … for glibc (not verified: musl)`;
+* what a run **can** assert about the other ABI without executing it - the file is
+  present in the installed package and is a RISC-V object - belongs in
+  `commands/verify` (`physical_elf`), and all three recipes here do exactly that.
+
+Adding a musl hardware runner later is then a one-line change
+(`physical.variants: [glibc, musl]`), not a redesign.
 
 Exit codes are verdicts, and the report keeps them apart because they are different
 news for different people:
@@ -839,8 +971,10 @@ step and adds its table to the run summary. It exits zero whatever it finds.
 
 `physical-report-<slug>.json` is written on **every** exit path, including
 `environment`, and holds the verdict, the digests (expected and installed), the
-binding the recipe found, what `file` said, the collected facts and checks, and the
-host (architecture, cpu model, ISA string, glibc, node, npm). The workflow renders it
+binding the recipe found, what `file` said, the collected facts and checks, the
+host (architecture, its C library, cpu model, ISA string, glibc version, node, npm),
+and `variants.verified` / `variants.unverified` - which ABIs this run could execute and
+which it could not (§12.3b). The workflow renders it
 as a table in the job summary, uploads it as an artifact, and exits non-zero on
 anything but `ok`/`skipped`. Nothing is written back into the repository: the report
 is evidence, not state.
@@ -866,3 +1000,114 @@ node >= 20 availability, `file` and `flock` presence, the cpu model and ISA stri
 and whether that box can reach the registry. `PHYSICAL_ALLOW_FOREIGN_ARCH=true` is
 the only way to run the wrapper outside a riscv64 environment; it exists so the
 rehearsal is possible, and a workflow never sets it.
+
+## 13. npm registry wiring
+
+A build touches npm for two different reasons, and they must not share an address
+(`.dsh/plan.md` D43). `mirrors.yml` at the repository root says where each one points;
+everything else - the templates, the recipes, the generated snippets - reads it from
+there.
+
+| Role | What it is | Where the value comes from |
+| --- | --- | --- |
+| **dependencies** | anything `npm install` resolves while fetching, building or testing | the generated `.npmrc` and the `RUYI_NPM_*` variables on every `docker run` |
+| **baseline** | upstream's own published release our tarball is built on (`.stat base.url`, the generated `npm` route, rolldown's wrapper tarball) | `RUYI_NPM_BASELINE`, from `mirrors.yml`; never overridable by an environment variable |
+| **publish** | where these packages are published | `.stat npm_publish[].registry`, which `check_mirrors.py` requires to equal `mirrors.yml` |
+
+### 13.1 Why the baseline is not the group
+
+This project publishes under upstream's own name and version (`bufferutil@4.2.0` is
+upstream's `bufferutil@4.2.0` plus a riscv64 prebuild). A group repository aggregates
+upstream *and* our repository, so in a group that name@version resolves to **our**
+modified tarball - 174kB against upstream's 166kB for bufferutil, measured - and the
+group answers `dist.integrity` with nothing at all. The generated npm route checks the
+integrity the registry reports, so it would not fail: it would skip the check and
+extract the wrong tree (measured 2026-11-25 and 2026-12-02; see
+`.dsh/change-logs/组仓库依赖与多C库-2026-12-02.md`).
+
+The escape hatch is one variable, for dependencies only:
+`RUYI_MIRROR_NPM=https://registry.npmjs.org python3 scripts/render.py …`. It exists so a
+rehearsal or a broken mirror can be worked around **visibly**; there is no automatic
+fallback, because a fallback turns "the mirror is down" into "this build quietly used
+the public registry".
+
+### 13.2 What the rendered action carries
+
+The `prepare toolchain` step writes `$GITHUB_WORKSPACE/.container-home/.npmrc` with the
+dependency registry, and every container run gets:
+
+| Variable | Value |
+| --- | --- |
+| `npm_config_registry` | the dependency registry (npm's own knob, so tools that read no file still follow) |
+| `npm_config_userconfig` | `/w/.container-home/.npmrc` (the file above, in the container) |
+| `RUYI_NPM_DEPENDENCIES` | the dependency registry |
+| `RUYI_NPM_BASELINE` | the baseline registry |
+| `RUYI_NPM_PUBLISH` | the publish registry - **test step only** |
+
+`RUYI_NPM_PUBLISH` is deliberately absent from fetch, patch and build: where a package
+is published cannot change the artifact, and the cache key hashes those three steps'
+command text (`§9`). The test step has it because a recipe may render the manifest it
+asserts on, and that manifest has to name the same registry the publish step will write.
+
+When `mirrors.yml` declares `auth:` `token` or `basic` for the dependency registry, the
+prepare step appends `<dart>:_authToken=${VAR}` (or `:_auth`) to the same `.npmrc`, with
+npm expanding the variable itself - the shape `scripts/auth_function.sh` writes for
+publishing, and a test keeps the two in agreement.
+
+### 13.3 What a recipe may and may not do
+
+* A snippet that installs a dependency uses `npm install` **without** `--registry`: the
+  address is in the environment. A literal registry URL in `commands/{build,test,patch,
+  install,verify}` is a lint failure.
+* A snippet that fetches upstream's own tarball (a baseline) reads `RUYI_NPM_BASELINE`
+  and refuses to run without it (`${VAR:?...}`), and **keeps a pinned
+  `sha256sum`/`sha512sum` check**: the digest is the actual guarantee, and it is what
+  makes a wrong registry loud instead of silent:
+
+  ```bash
+  BASELINE="${RUYI_NPM_BASELINE:?RUYI_NPM_BASELINE is not set}"
+  curl -fsSLO "${BASELINE%/}/pkg/-/pkg-1.0.0.tgz"
+  echo "<pinned sha512>  pkg-1.0.0.tgz" | sha512sum -c -
+  ```
+
+* A recipe that pins its own registry is allowed to name it in `.stat` (`npm.registry`),
+  which is the one case where the generated route renders a literal address.
+* Exceptions go in `.stat` with a reason, and a reason is mandatory:
+
+  ```yaml
+  mirrors:
+    allow:
+      - host: registry.npmjs.org
+        reason: pins an upstream release the group does not carry
+  ```
+
+### 13.4 The two-sided check
+
+`python3 scripts/check_mirrors.py` (run with the render self-check on every pull
+request) judges a URL by its context, not by its host:
+
+| Where | Rule |
+| --- | --- |
+| `commands/{build,test,patch,install,verify}` | no registry URL at all - use the injected address |
+| `commands/fetch` | a baseline URL is allowed, must match the baseline registry, and must come with a `sha256sum`/`sha512sum` |
+| `.stat` `npm.registry`, `npm_publish[].base.url` | must be the baseline registry |
+| `.stat` `npm_publish[].registry` | must equal `mirrors.yml` `npm.publish` |
+| `.github/templates/*.yml`, `scripts/*_template.sh` | placeholders (`{{mirror.npm.*}}`) only |
+| hosts in `mirrors.yml out_of_scope` | ignored - cargo, rustup, apt, images and git stay on their upstreams |
+
+Comments are not code: a snapshot whose registry mention is prose explaining this policy
+passes. Only live lines are judged.
+
+### 13.5 Rehearsing it without breaking anything
+
+Two drills, because one run cannot show both halves (`workflow_dispatch` →
+`mirror_drill`):
+
+| Drill | Blocks | Expected result | What it proves |
+| --- | --- | --- | --- |
+| `dependencies` | the baseline host | green (run against a cached tree, so no fetch) | installs never needed the public registry |
+| `baseline` | the dependency host | **red, loudly** | the baseline really comes from upstream |
+
+`scripts/mirror_drill.py` turns the choice into `--add-host <host>:127.0.0.1` for every
+container run, reading the host from `mirrors.yml`. A run without a drill passes no
+extra flags at all.

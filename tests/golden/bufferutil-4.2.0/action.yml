@@ -43,6 +43,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # publish-only runs no container at all: the tree is present and nothing is
+        # fetched, built or tested, so resolving and pulling images here would be pure
+        # cost (D43/A1 - publishing has its own job now).
+        if [ "${{ inputs.publish_only }}" = "true" ]; then
+          echo "publish-only: no container runs, so no images to resolve"
+          mkdir -p "$GITHUB_WORKSPACE/.container-home"
+          exit 0
+        fi
         image="${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}"
         test_image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}}"
         echo "build image: $image (linux/riscv64) via native toolchain"
@@ -67,7 +75,49 @@ runs:
         }
         pull_image "linux/riscv64" "$image"
         pull_image "linux/riscv64" "$test_image"
+
+        # Which runtime the test image actually provides (D43). This job builds for
+        # glibc, and a test step running in the other libc does not fail
+        # with a clear message - it fails inside the recipe, or passes on a loader that
+        # happens to be there. The check is on the host, before anything is built.
+        libc_of_image() {
+          # One long line on purpose: a backslash-newline inside a single-quoted script
+          # is literal text, not a continuation, and would be a trap.
+          docker run --rm --platform "$2" "$1" sh -c 'if [ -e /lib/ld-musl-riscv64.so.1 ] || [ -e /etc/alpine-release ]; then echo musl; else echo glibc; fi'
+        }
+        test_libc=$(libc_of_image "$test_image" "linux/riscv64")
+        if [ "$test_libc" != "glibc" ]; then
+          echo "ERROR: the test image $test_image is $test_libc, but this job builds glibc." >&2
+          echo "  A glibc artifact has to be tested in a glibc runtime:" >&2
+          echo "  a mismatch hides real failures behind a wrong loader." >&2
+          echo "  Set RISCV_TEST_IMAGE to npm-riscv64/toolchain:riscv64, or fix the image itself." >&2
+          exit 1
+        fi
+        echo "test image libc: $test_libc (matches the glibc variant)"
+
         mkdir -p "$GITHUB_WORKSPACE/.container-home"
+
+        # npm dependency wiring (D43). `npm install` inside a container reads this file,
+        # so the address comes from mirrors.yml instead of from each snippet, and a
+        # snippet that needs a package we published ourselves still resolves it.
+        #
+        # The baseline registry (upstream's own release, which our tarballs are built on)
+        # is a different thing and is handed over separately: in a group the same
+        # name@version would be *our* tarball, reported without any dist.integrity, so
+        # the checksum check would be skipped instead of failing. Rehearsals block the
+        # host per run rather than turning this into a variable.
+        # Extra flags for every container run, authored by scripts/mirror_drill.py for a
+        # rehearsal (D43). One flag per line, because a shell array cannot cross steps and
+        # word-splitting a string would quietly break on a value with a space.
+        drill_args="$GITHUB_WORKSPACE/.container-home/docker-args"
+        : > "$drill_args"
+        if [ -n "${RISCV_DOCKER_ARGS:-}" ]; then
+          for arg in ${RISCV_DOCKER_ARGS}; do printf '%s\n' "$arg" >> "$drill_args"; done
+          echo "extra docker args: ${RISCV_DOCKER_ARGS} (mirror drill)"
+        fi
+        npmrc="$GITHUB_WORKSPACE/.container-home/.npmrc"
+        printf '%s\n' 'registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group' > "$npmrc"
+        echo "npm dependencies: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group (baseline: https://registry.npmjs.org)"
         docker run --rm --platform linux/riscv64 "$image" uname -m
 
     # A cache hit means the same inputs already produced this tree, so the three
@@ -80,12 +130,21 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
         image="${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}"
         docker run --rm --platform linux/riscv64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e npm_config_userconfig=/w/.container-home/.npmrc \
+          -e RUYI_NPM_DEPENDENCIES=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
+          -e RISCV_VARIANT=glibc -e RISCV_LIBC=glibc \
           -v "$GITHUB_WORKSPACE:/w" -w /w \
           -e SRC_DIR=src -e TMP_DIR=.fetch-tmp \
+          ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/.rendered/action/steps/fetch.sh"
 
     # 3/5 - build
@@ -94,16 +153,30 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
         image="${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}"
         docker run --rm --platform linux/riscv64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e npm_config_userconfig=/w/.container-home/.npmrc \
+          -e RUYI_NPM_DEPENDENCIES=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
+          -e RISCV_VARIANT=glibc -e RISCV_LIBC=glibc \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/src/" \
           -e SRC_DIR=src \
+          ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/.rendered/action/steps/build.sh"
 
     # 4/5 - test: runs on the target CPU even for a cross recipe, and also asserts
     # the artifact really is a RISC-V object.
+    #
+    # The test step also gets RUYI_NPM_PUBLISH: it renders the manifest a recipe asserts
+    # on, so that value has to match what the publish step will write. The three steps
+    # above do not get it, because where a package is published cannot change the
+    # artifact - and a changed variable there would change the cache key for nothing.
     #
     # RECIPE_DIR is the recipe inside the container, so a test step can read the
     # recipe's own data files: the riscv64 skip list lives next to the recipe it
@@ -113,12 +186,22 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
         image="${RISCV_TEST_IMAGE:-${RISCV_IMAGE:-npm-riscv64/toolchain:riscv64}}"
         docker run --rm --platform linux/riscv64 \
           --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
           -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e npm_config_userconfig=/w/.container-home/.npmrc \
+          -e RUYI_NPM_DEPENDENCIES=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group \
+          -e RUYI_NPM_BASELINE=https://registry.npmjs.org \
+          -e RISCV_VARIANT=glibc -e RISCV_LIBC=glibc \
+          -e RUYI_NPM_PUBLISH=https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/ \
           -v "$GITHUB_WORKSPACE:/w" -w "/w/src/" \
           -e SRC_DIR=src -e RECIPE_DIR="/w/packages/bufferutil/4.2.0" \
+          ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/.rendered/action/steps/test.sh"
 
     # 5/5 - publish: runs on the host, no emulation needed to move files and

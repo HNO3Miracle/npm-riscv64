@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -60,6 +61,45 @@ def evaluate_if(condition: str | None, **inputs: bool) -> bool:
     return True
 
 
+def substitute_inputs(text: str, **inputs: bool) -> str:
+    """Replace the ``${{ inputs.name }}`` references a step's script carries.
+
+    GitHub interpolates those before the shell sees them; running the block with bash
+    directly would leave the literal text behind ("bad substitution"), which is not
+    what CI does. Only the plain form is supported, matching what the template is
+    allowed to contain - anything else is a template bug worth failing on.
+    """
+    for name, value in inputs.items():
+        replacement = "true" if value else "false"
+        for spaced in (f"${{{{ inputs.{name} }}}}", f"${{{{inputs.{name}}}}}"):
+            text = text.replace(spaced, replacement)
+    leftover = re.search(r"\$\{\{.*?\}\}", text)
+    if leftover:
+        raise SystemExit(
+            f"the action contains an expression the local runner cannot evaluate: {leftover.group(0)}"
+        )
+    return text
+
+
+def images_from_action(action: dict) -> tuple[str, str]:
+    """The (build, test) image pair the rendered action falls back to.
+
+    Reading it from the action rather than restating it here keeps one source of truth:
+    a `--variant musl` render then runs in the musl pair locally exactly as in CI, and
+    a change to the image map cannot leave the local runner behind.
+    """
+    prepare = ""
+    for step in action.get("runs", {}).get("steps", []):
+        if step.get("name") == "prepare toolchain":
+            prepare = str(step.get("run") or "")
+            break
+    build = re.search(r'image="\$\{RISCV_IMAGE:-([^}]+)\}"', prepare)
+    test = re.search(
+        r'^test_image="\$\{RISCV_TEST_IMAGE:-\$\{RISCV_IMAGE:-([^}]+)\}\}"', prepare, re.MULTILINE
+    )
+    return (build.group(1) if build else ""), (test.group(1) if test else "")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pkg", required=True)
@@ -83,14 +123,22 @@ def main(argv: list[str] | None = None) -> int:
         help="pretend the tree came from the build cache (skip fetch, patch and build)",
     )
     parser.add_argument(
+        "--variant",
+        default=os.environ.get("RISCV_VARIANT", ""),
+        help="ABI to render for, e.g. musl (default: the recipe's first declared variant); "
+        "it also picks the default images, which is what makes a musl run one command",
+    )
+    parser.add_argument(
         "--image",
-        default=os.environ.get("RISCV_IMAGE", "npm-riscv64/toolchain:riscv64"),
-        help="container image the build steps run in (the cross image for a cross recipe)",
+        default=os.environ.get("RISCV_IMAGE", ""),
+        help="container image the build steps run in (the cross image for a cross recipe; "
+        "default: the image of the (toolchain, variant) pair)",
     )
     parser.add_argument(
         "--test-image",
         default=os.environ.get("RISCV_TEST_IMAGE", ""),
-        help="container image the test step runs in (defaults to the build image)",
+        help="container image the test step runs in (default: the runtime of the ABI "
+        "being built, which is the only image an ABI test can pass in)",
     )
     parser.add_argument(
         "--auth-kind",
@@ -123,6 +171,8 @@ def main(argv: list[str] | None = None) -> int:
         "--out-dir",
         STEPS_DIR,
     ]
+    if args.variant:
+        render_cmd += ["--variant", args.variant]
     if registry or args.auth_kind:
         # --override takes one field per flag, so every publish entry is patched.
         recipe_stat = (REPO_ROOT / args.root).joinpath(*args.pkg.split("/"), args.ver, ".stat")
@@ -159,31 +209,38 @@ def main(argv: list[str] | None = None) -> int:
     only = [s.strip() for s in (args.only or "").split(",") if s.strip()]
     skip = [s.strip() for s in (args.skip or "").split(",") if s.strip()]
 
+    # The images default to the pair render.py put in the action, so `--variant musl`
+    # (or RISCV_VARIANT=musl) is enough and the local run reproduces CI's pairing
+    # instead of hardcoding a glibc image here.
+    default_build, default_test = images_from_action(action)
+    build_image = args.image or default_build
+    test_image = args.test_image or default_test or build_image
     env = dict(os.environ)
     env.update(
         GITHUB_WORKSPACE=str(workspace),
-        RISCV_IMAGE=args.image,
-        RISCV_TEST_IMAGE=args.test_image or args.image,
+        RISCV_IMAGE=build_image,
+        RISCV_TEST_IMAGE=test_image,
         PYTHONUNBUFFERED="1",
         # Keep npm caches inside the sandbox: the host home may be read-only.
         npm_config_cache=str(workspace / ".npm-cache"),
     )
 
     print(f"workspace: {workspace}")
-    print(f"image    : {args.image}")
-    print(f"test img : {env['RISCV_TEST_IMAGE']}")
+    print(f"variant  : {args.variant or '(recipe default)'}")
+    print(f"image    : {build_image}")
+    print(f"test img : {test_image}")
     failures = 0
     for step in steps:
         name = str(step.get("name", "?"))
         if "run" not in step:
             print(f"\n=== skipping non-run step: {name}")
             continue
-        if not evaluate_if(
-            step.get("if"),
+        step_inputs = dict(
             publish=args.publish,
             reuse=args.reuse,
             publish_only=args.publish_only,
-        ):
+        )
+        if not evaluate_if(step.get("if"), **step_inputs):
             print(f"\n=== skipped by if-condition: {name}")
             continue
         if only and not any(token in name for token in only):
@@ -194,7 +251,10 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"\n=== step: {name}")
         completed = subprocess.run(
-            ["bash", "-c", str(step["run"])], cwd=workspace, env=env, text=True
+            ["bash", "-c", substitute_inputs(str(step["run"]), **step_inputs)],
+            cwd=workspace,
+            env=env,
+            text=True,
         )
         if completed.returncode != 0:
             failures += 1

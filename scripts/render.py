@@ -32,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_patches  # noqa: E402
+import mirrors as mo  # noqa: E402
 import recipe_lib as rl  # noqa: E402
 
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z0-9_.\-]+)\s*\}\}")
@@ -71,7 +72,34 @@ SRC_DIR = "src"
 #: The Rust target triple a cross recipe builds for. Cargo spells the linker /
 #: compiler environment variables after it, and Cargo.toml-level tooling expects
 #: the same spelling.
+#: Rust target triple per ABI. The gnu one is what every cross recipe built before
+#: variants existed; musl is a different target, not a flag on the same one - a build
+#: for `...-musl` linked by the glibc cross compiler is a glibc binary under a musl
+#: name, which is what the stage-5 pilot caught.
 RISCV_TARGET_TRIPLE = "riscv64gc-unknown-linux-gnu"
+
+#: Image per (toolchain, ABI). The native glibc image is also the runtime every test
+#: step uses for a glibc build; a musl build tests in the musl image, because that is
+#: where its loader lives (D43/V4).
+IMAGES = {
+    ("native", "glibc"): "npm-riscv64/toolchain:riscv64",
+    ("native", "musl"): "npm-riscv64/toolchain:musl",
+    ("cross", "glibc"): "npm-riscv64/toolchain:cross",
+    ("cross", "musl"): "npm-riscv64/toolchain:cross-musl",
+}
+
+#: The ABI's Rust target. Only used for the cross toolchain link line and the test step.
+RISCV_TARGET_TRIPLES = {
+    "glibc": "riscv64gc-unknown-linux-gnu",
+    "musl": "riscv64gc-unknown-linux-musl",
+}
+
+#: Where each ABI's native image is built from, for the error message of a missing image.
+MUSL_TEMPLATE_DOCKERFILE = "docker/riscv64-musl.Dockerfile"
+
+
+def musl_template_dockerfile() -> str:
+    return MUSL_TEMPLATE_DOCKERFILE
 
 
 class RenderError(Exception):
@@ -267,10 +295,22 @@ def _npm_fn(stat: dict) -> str:
         )
     name = _sh_single(str(npm.get("name", "")))
     version = _sh_single(str(npm.get("version", "")))
-    registry = _sh_single(str(npm.get("registry") or "https://registry.npmjs.org"))
+    # The baseline is upstream's own release, never the group: in a group the same
+    # name@version is the tarball this project publishes, and the group reports no
+    # dist.integrity, so the checksum below would be skipped rather than fail
+    # (mirrors.yml, .dsh/plan.md D43, measured 2026-12-02). A recipe may pin its own
+    # registry, which is the one case where a literal URL belongs here.
+    pinned = str(npm.get("registry") or "").strip()
+    if pinned:
+        registry_line = f"  local registry={_sh_single(pinned)}"
+    else:
+        registry_line = (
+            '  local registry="${RUYI_NPM_BASELINE:?npm baseline registry is not set; '
+            'it comes from mirrors.yml}"'
+        )
     return f"""fetch_npm() {{
-  echo "  [fetch] route npm: {name}@{version} from {registry}"
-  local registry='{registry}'
+  {registry_line}
+  echo "  [fetch] route npm: {name}@{version} from $registry"
   local encoded tarball integrity tgz="$TMP_DIR/npm-package.tgz"
   encoded=$(printf '%s' '{name}' | sed 's|/|%2F|g')
   # Resolve dist.tarball through the registry metadata API; never build URLs by hand.
@@ -626,6 +666,15 @@ def generate_physical(target: rl.Target, variables: dict) -> str:
     template = template.replace("@@SLUG@@", target.slug_pkg)
     template = template.replace("@@REGISTRY@@", registry)
     template = template.replace("@@SOURCE@@", source)
+    # Rendered here rather than exported by the workflow: a hardware run cannot check
+    # something the recipe does not declare, and the action's input surface stays what
+    # the workflow already controls (D43, stage 6).
+    template = template.replace(
+        "@@PHYSICAL_VARIANTS@@", str(variables.get("target.physical_variants") or "")
+    )
+    template = template.replace(
+        "@@PHYSICAL_UNVERIFIED@@", str(variables.get("target.physical_unverified") or "")
+    )
     return template
 
 
@@ -649,6 +698,20 @@ def is_physical_template(template_name: str) -> bool:
     return template_name.endswith("physical.template.yml")
 
 
+def resolve_publish_registry(stat: dict, mirror: mo.MirrorConfig | None) -> str:
+    """The registry the publish step (and the test step's own installs) should use.
+
+    Recipes declare it per entry in .stat; mirrors.yml is the project-wide value and the
+    lint requires the two to agree, so taking the first entry here keeps a local
+    ``--publish-registry`` override working without a second source of truth.
+    """
+    entries = [e for e in (stat.get("npm_publish") or []) if isinstance(e, dict)]
+    configured = str(entries[0].get("registry") or "") if entries else ""
+    if configured:
+        return normalize_registry(configured)
+    return normalize_registry(mirror.npm.publish if mirror else "")
+
+
 def build_variables(
     target: rl.Target,
     stat: dict,
@@ -656,6 +719,8 @@ def build_variables(
     recipe_dir: str,
     steps_dir: str,
     template_name: str = "action.template.yml",
+    mirror: mo.MirrorConfig | None = None,
+    variant: str = rl.DEFAULT_VARIANT,
 ) -> tuple[dict, dict[str, str]]:
     variables: dict = {}
     flatten("", stat, variables)
@@ -682,13 +747,28 @@ def build_variables(
     cross = rl.toolchain_kind(stat) == rl.TOOLCHAIN_CROSS
     if cross:
         build_platform = "linux/amd64"
-        build_image = "npm-riscv64/toolchain:cross"
         build_dockerfile = "docker/riscv64-cross.Dockerfile"
-        test_image = "npm-riscv64/toolchain:riscv64"
     else:
         build_platform = "linux/riscv64"
-        build_image = test_image = "npm-riscv64/toolchain:riscv64"
-        build_dockerfile = "docker/riscv64-toolchain.Dockerfile"
+        build_dockerfile = (
+            musl_template_dockerfile()
+            if variant == "musl"
+            else "docker/riscv64-toolchain.Dockerfile"
+        )
+    # The image pair is chosen by (toolchain, ABI), not by toolchain alone: a glibc
+    # toolchain cannot produce a musl binary, and the musl one is a different image.
+    build_image = IMAGES[(rl.toolchain_kind(stat), variant)]
+    # The test image is the *runtime* the artifact was built for. Testing a musl
+    # binary in a glibc container does not fail loudly - it fails confusingly, or not
+    # at all when the loader happens to resolve - so the pair is fixed here and
+    # asserted once more on the host (see the template's libc check).
+    test_image = IMAGES[("native", variant)]
+
+    # A hardware run verifies as many ABIs as the recipe scopes it to, and the rest is
+    # reported as not verified rather than counted as a pass (D43, stage 6).
+    declared_variants = rl.variants_of(stat)
+    physical_variants = rl.physical_variants_of(stat)
+    unverified_variants = [item for item in declared_variants if item not in physical_variants]
 
     main_name = rl.main_publish_name(stat, target.pkg)
     variables.update(
@@ -712,11 +792,42 @@ def build_variables(
             "build.dockerfile": build_dockerfile,
             "test.platform": "linux/riscv64",
             "test.image": test_image,
-            "riscv.triple": RISCV_TARGET_TRIPLE,
+            "riscv.triple": RISCV_TARGET_TRIPLES[variant],
+            # Which ABI this job builds. Snippets read the environment variables rather
+            # than this placeholder; it is here so the template can name the image, the
+            # assertion and the logs after it.
+            "target.variant": variant,
+            "target.libc": variant,
+            # Which ABIs a *hardware* run may verify (D43, stage 6). A recipe that
+            # builds two ABIs but scopes verification to one says so here, and the
+            # action reports the other as not verified instead of implying a pass.
+            "target.physical_variants": " ".join(physical_variants),
+            "target.physical_unverified": " ".join(unverified_variants),
+            "target.physical_libc": physical_variants[0],
+            "has.unverified_variants": bool(unverified_variants),
         }
     )
 
-    artifact_glob = str((stat.get("artifacts") or {}).get("path") or "")
+    # npm wiring (D43): the addresses come from mirrors.yml, and every container run is
+    # handed them, so no snippet has to know where a registry lives. Only addresses are
+    # rendered - what the registry *contains* never enters the build key here, though a
+    # changed address does, which is what makes a mirror swap rebuild rather than reuse.
+    if mirror is not None:
+        variables.update(
+            {
+                "mirror.npm.dependencies": mirror.npm.dependencies,
+                "mirror.npm.baseline": mirror.npm.baseline,
+                "mirror.npm.publish": mirror.npm.publish,
+                "mirror.npm.userconfig": mo.NPMRC_PATH_IN_CONTAINER,
+                "mirror.npm.credential": mirror.npm.needs_credential,
+                "mirror.npm.token_env": mirror.npm.token_env,
+                "mirror.npm.dart": mo.nerf_dart(mirror.npm.dependencies),
+                "mirror.npm.auth_field": mirror.npm.auth_field,
+                "npm.publish.registry": resolve_publish_registry(stat, mirror),
+            }
+        )
+
+    artifact_glob = rl.artifact_glob(stat, variant)
     physical_section = stat.get("physical") if isinstance(stat.get("physical"), dict) else {}
     if is_physical_template(template_name):
         # Read registry: consumers point at a group repository, which need not be the
@@ -842,6 +953,7 @@ def render_target(
     publish_scope: str | None = None,
     publish_registry: str | None = None,
     physical_registry: str | None = None,
+    variant: str | None = None,
 ) -> tuple[str, dict[str, str]]:
     """Render one recipe.
 
@@ -851,6 +963,17 @@ def render_target(
     template_name = template.name
     target = rl.find_target(root, pkg, ver)
     stat = rl.load_stat(target)
+    declared = rl.variants_of(stat)
+    if variant is None:
+        variant = declared[0]
+    elif variant not in declared:
+        raise RenderError(
+            f"{target.ident} declares variants {declared}; cannot render for '{variant}' "
+            "(the matrix only runs declared ABIs)"
+        )
+    target = rl.Target(
+        pkg=target.pkg, ver=target.ver, path=target.path, variant=variant
+    )
     for dotted, value in (overrides or {}).items():
         apply_override(stat, dotted, value)
     if publish_scope:
@@ -889,11 +1012,17 @@ def render_target(
     if problems:
         raise RenderError("\n".join(problems))
 
+    try:
+        mirror = mo.load(root)
+    except mo.MirrorsError as exc:
+        problems.append(f"{target.ident}: {exc}")
+        raise RenderError("\n".join(problems)) from exc
+
     recipe_dir = rl.relative_recipe_dir(root, target)
     if steps_dir is None:
         steps_dir = f".rendered/{target.slug_pkg}/{target.slug_ver}"
     variables, scripts = build_variables(
-        target, stat, layers, recipe_dir, steps_dir, template_name
+        target, stat, layers, recipe_dir, steps_dir, template_name, mirror, target.variant
     )
     text = template.read_text(encoding="utf-8")
     rendered = render_template(text, variables, allow_unresolved=allow_unresolved)
@@ -1109,6 +1238,14 @@ def main(argv: list[str] | None = None) -> int:
         "(default: physical.registry from .stat)",
     )
     parser.add_argument(
+        "--variant",
+        default=None,
+        choices=list(rl.VARIANTS),
+        help="which ABI this action is rendered for (default: the recipe's first "
+        "declared variant, usually glibc); it picks the images and hands the ABI to "
+        "every container run",
+    )
+    parser.add_argument(
         "--allow-unresolved",
         action="store_true",
         help="keep unresolved placeholders instead of failing (debugging only)",
@@ -1150,6 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
             publish_scope=args.publish_scope,
             publish_registry=args.publish_registry,
             physical_registry=args.physical_registry,
+            variant=args.variant,
         )
     except rl.RecipeError as exc:
         print(f"error: {exc}", file=sys.stderr)

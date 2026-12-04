@@ -19,7 +19,9 @@ Decisions this file implements (.dsh/主页与主仓同步计划-2026-11-27.md, 
 * ``updated_at`` is the job's own run time, written as a *string* of epoch seconds so
   both files parse the same way, and it advances on every run - the daily PR is the
   site's liveness signal, not a side effect of the payload changing;
-* one row per version, because ``base`` and ``patch`` are per-version;
+* one row per version, because ``base`` and ``patch`` are per-version; ``arch`` is a
+  *list* - one version can ship a glibc build and a musl build (D43/A17) - and a
+  single ABI is still a list, so the column keeps one shape;
 * a missing patch is written as ``-`` in both files, so the page can print it as is;
 * ``base`` is the *upstream baseline* tarball, and for a package split into a wrapper
   plus per-platform bindings (rolldown) it is the *wrapper's* baseline - the bindings
@@ -69,7 +71,10 @@ EMPTY_PATCH = "-"
 
 #: Architectures this generator understands. Anything else is a bug in a recipe, not
 #: something to invent a name for.
-ARCH_VALUES = ("riscv64_glibc", "riscv64_musl")
+#: The ABIs a recipe can build for. Fixed order: glibc first, then musl, everywhere -
+#: in ``arch`` lists, in the markdown table and in the diff a pull request shows.
+LIBC_VALUES = ("glibc", "musl")
+ARCH_VALUES = tuple(f"riscv64_{libc}" for libc in LIBC_VALUES)
 
 #: npm's own URL convention for a package tarball. Used only when a recipe's ``.stat``
 #: does not declare ``base`` (rolldown's wrapper does not).
@@ -119,33 +124,62 @@ def name_key(name: str) -> tuple:
     return (name.lower(), name)
 
 
-def riscv64_arch(stat: dict) -> str | None:
-    """The ``arch`` value for a recipe, or ``None`` when it needs no riscv64 build.
+def riscv64_arches(stat: dict) -> list[str] | None:
+    """Which riscv64 ABIs a recipe ships, as ``arch`` values, or ``None`` for no build.
 
-    Three declarations count, in order: a publish target that says ``cpu: riscv64``
-    (rolldown's binding), an optional dependency on a riscv64 platform package (a
-    wrapper without a target of its own), and a riscv64 path in what the recipe stages
-    or overlays (node-gyp-build prebuilds). The first two carry the libc explicitly;
-    the third infers it from the directory name node-gyp-build would use.
+    One version can produce more than one binary now: the same recipe builds against
+    glibc and against musl, and both ship from the same version directory (.dsh/plan.md
+    D43). So ``arch`` is a list, in a fixed order - glibc first, then musl - because the
+    file it lands in is compared byte for byte every day and an accidental order flip
+    would open a pull request for nothing.
+
+    Three declarations count, in order:
+
+    1. ``variants:`` in ``.stat`` - the recipe says which ABIs it builds, which is the
+       only source that survives a group-specific naming scheme;
+    2. a publish target that states ``libc`` (a platform package such as rolldown's
+       binding, or a wrapper's optional dependencies on one);
+    3. a libc tag in the file names the recipe stages or overlays - node-gyp-build
+       expresses libc as ``pkg.glibc.node`` / ``pkg.musl.node`` inside one directory,
+       never as a directory suffix, so the *path* alone cannot carry it (measured
+       2026-12-02: a ``linux-riscv64-musl/`` directory is ignored by that loader).
     """
     publish = [e for e in (stat.get("npm_publish") or []) if isinstance(e, dict)]
+    libcs: set[str] = set()
+
+    declared = stat.get("variants")
+    if isinstance(declared, (list, tuple)) and declared:
+        libcs.update(str(v).strip().lower() for v in declared if str(v).strip())
 
     for entry in publish:
         if str(entry.get("cpu") or "").strip().lower() == "riscv64":
-            libc = str(entry.get("libc") or DEFAULT_LIBC).strip().lower()
-            return f"riscv64_{libc}"
+            libcs.add(str(entry.get("libc") or DEFAULT_LIBC).strip().lower())
 
     for entry in publish:
         for dep in entry.get("optional_dependencies") or []:
             dep_name = str(dep).lower()
             if "riscv64" in dep_name and ("binding" in dep_name or "prebuild" in dep_name):
-                return "riscv64_musl" if "-musl" in dep_name else "riscv64_glibc"
+                libcs.add("musl" if "-musl" in dep_name else "glibc")
+
+    # A file-name tag is the only libc signal some recipes carry: node-gyp-build reads
+    # ``pkg.glibc.node`` / ``pkg.musl.node`` inside one ``linux-riscv64/`` directory, and
+    # napi-rs names its binary ``...riscv64-gnu.node`` / ``...riscv64-musl.node``.
+    for text in _riscv64_paths(stat):
+        if ".musl." in text or "-musl." in text:
+            libcs.add("musl")
+        if ".glibc." in text or "-gnu." in text:
+            libcs.add("glibc")
+
+    if libcs:
+        # Known ABIs in the fixed order, then anything unrecognised as it was declared -
+        # the document check rejects that, and naming it here makes the message useful.
+        known = [f"riscv64_{libc}" for libc in LIBC_VALUES if libc in libcs]
+        unknown = [f"riscv64_{libc}" for libc in sorted(libcs) if libc not in LIBC_VALUES]
+        return known + unknown
 
     for text in _riscv64_paths(stat):
-        if "riscv64-musl" in text:
-            return "riscv64_musl"
         if "riscv64" in text:
-            return "riscv64_glibc"
+            return [f"riscv64_{DEFAULT_LIBC}"]
     return None
 
 
@@ -387,12 +421,13 @@ def collect(
         name = str(publish.get("name") or rl.main_publish_name(stat, target.pkg))
         version = str(publish.get("version") or target.ver)
 
-        arch = riscv64_arch(stat)
-        if arch is not None and arch not in ARCH_VALUES:
+        arches = riscv64_arches(stat)
+        unknown = [a for a in (arches or []) if a not in ARCH_VALUES]
+        if unknown:
             sync.skipped.append(
                 {
                     "recipe": target.ident,
-                    "reason": f"unknown riscv64 ABI '{arch}' (expected one of {', '.join(ARCH_VALUES)})",
+                    "reason": f"unknown riscv64 ABI {unknown} (expected values from {', '.join(ARCH_VALUES)})",
                 }
             )
             continue
@@ -405,7 +440,7 @@ def collect(
             sync.not_published.append({"name": name, "version": version})
             continue
 
-        if arch is None:
+        if arches is None:
             sync.noarch.append({"name": name, "version": version})
             continue
 
@@ -418,7 +453,7 @@ def collect(
             {
                 "name": name,
                 "version": version,
-                "arch": arch,
+                "arch": arches,
                 "base": base,
                 "patch": ", ".join(patches) if patches else EMPTY_PATCH,
             }
@@ -456,7 +491,63 @@ def footer(updated_at: int, source_repo: str, branch: str, commit: str) -> str:
     return f"{FOOTER_PREFIX} {stamp} (UTC+8) · source: {source_repo}@{branch}{tail}"
 
 
+#: Characters that would end a markdown link early. The URL part is percent-encoded
+#: rather than escaped with backslashes, because a registry URL is machine-readable first
+#: and a copy-paste of it has to keep working.
+LINK_UNSAFE = ((" ", "%20"), ("(", "%28"), (")", "%29"), ("<", "%3C"), (">", "%3E"))
+
+
+def link_cell(url: str, text: str | None = None) -> str:
+    """``[text](url)`` - the cell a reader clicks.
+
+    Why a link at all (A17): the reader of ``npm.md`` wants the tarball and the patch as
+    something to click, and a raw URL makes every row impossible to scan. The label is
+    the file name, which says which version and where it came from.
+    """
+    raw = str(url)
+    label = text or raw.rstrip("/").rsplit("/", 1)[-1] or raw
+    for unsafe, escape in LINK_UNSAFE:
+        raw = raw.replace(unsafe, escape)
+    return f"[{label}]({raw})"
+
+
+def url_cell(url: str) -> str:
+    """The ``base`` column: one tarball, shown by its file name."""
+    return link_cell(url)
+
+
+def arch_cell(arches: object) -> str:
+    """The ``arch`` column: a list, spelled the way pandas prints one.
+
+    ``['riscv64_glibc', 'riscv64_musl']`` is what a dataframe cell of lists shows, and
+    matching that keeps this table readable next to ``pypi.md``. A single ABI is still a
+    list - one shape for the column, so a later musl build does not change the format
+    (A17).
+    """
+    values = [str(value) for value in (arches if isinstance(arches, list) else [arches])]
+    return str(values)
+
+
+def patch_cell(patch: str) -> str:
+    """The ``patch`` column: one link per increment, or the ``-`` sentinel.
+
+    Several increments share a cell and are joined with ``, `` (Q14): a second row per
+    patch would break the one-row-per-version rule (A3).
+    """
+    parts = [part.strip() for part in str(patch).split(",") if part.strip()]
+    if not parts or parts == [EMPTY_PATCH]:
+        return EMPTY_PATCH
+    return ", ".join(link_cell(part) for part in parts)
+
+
 def _markdown_table(rows: Sequence["Column"], headers: Sequence[str]) -> list[str]:
+    """A padded table, aligned on the *rendered* cell.
+
+    A link is much wider than its label, so the column width is what the cell actually
+    occupies: padding by the label alone would leave the separator row shorter than the
+    rows it separates. Every cell here is already final text, so alignment in the source
+    (which is what a diff shows) costs nothing.
+    """
     widths = [
         max([len(head)] + [len(row[index]) for row in rows])
         for index, head in enumerate(headers)
@@ -485,7 +576,13 @@ def render_markdown(sync: Sync, updated_at: int, source_repo: str, branch: str, 
     instant as ``updated_at``, which is what makes the daily PR meaningful (A14).
     """
     rows = [
-        [entry["name"], entry["version"], entry["arch"], entry["base"], entry["patch"]]
+        [
+            entry["name"],
+            entry["version"],
+            arch_cell(entry["arch"]),
+            url_cell(entry["base"]),
+            patch_cell(entry["patch"]),
+        ]
         for entry in sync.riscv64
     ]
     lines = _markdown_table(rows, MARKDOWN_HEADERS)
@@ -543,8 +640,23 @@ def problems_with_document(doc: dict) -> list[str]:
                 problems.append(f"{where}.name '{name}' must look like @scope/name")
             if key != RISCV_KEY:
                 continue
-            if entry.get("arch") not in ARCH_VALUES:
-                problems.append(f"{where}.arch '{entry.get('arch')}' is not one of {ARCH_VALUES}")
+            arch = entry.get("arch")
+            if not isinstance(arch, list):
+                problems.append(
+                    f"{where}.arch must be a list of ABI names, got {arch!r} "
+                    f"(one ABI is still a list: ['{ARCH_VALUES[0]}'])"
+                )
+            else:
+                unknown = [value for value in arch if value not in ARCH_VALUES]
+                if unknown:
+                    problems.append(f"{where}.arch has unknown values: {unknown}")
+                elif len(set(arch)) != len(arch):
+                    problems.append(f"{where}.arch repeats {arch}")
+                elif arch != [value for value in ARCH_VALUES if value in set(arch)]:
+                    # Fixed order keeps the daily file stable and the diff readable.
+                    problems.append(
+                        f"{where}.arch '{arch}' is not in the fixed order {list(ARCH_VALUES)}"
+                    )
             base = str(entry.get("base") or "")
             if not _allowed_url(base):
                 problems.append(f"{where}.base is not an allowed URL: {base}")

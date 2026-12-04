@@ -94,6 +94,42 @@ if [ -z "$binding" ]; then
 fi
 physical_elf "$binding" || exit 14
 
+# Only one ABI can be *executed* here - this machine provides one C library, and the
+# wrapper reports the other as not verified. What the other ABI's file still has to
+# satisfy is presence and architecture: a package that shipped one prebuild while
+# promising two must not pass this run unnoticed.
+executed_abi="$(basename "$binding")"
+executed_abi="${executed_abi##*.}"
+executed_abi="${executed_abi%%.*}"
+for abi in glibc musl; do
+  companion="$pkg_dir/prebuilds/linux-riscv64/$pkg.$abi.node"
+  if [ ! -f "$companion" ]; then
+    # Declared but absent is a defect: the publish job merges every variant's tree into
+    # one package, so a package that promises two ABIs and carries one is broken. An
+    # ABI the recipe does not declare is simply not part of this package.
+    case " ${PHYSICAL_UNVERIFIED_VARIANTS:-} " in
+      *" $abi "*)
+        physical_check "companion-$abi" error "$(basename "$companion") is missing, but the recipe declares $abi"
+        exit 14
+        ;;
+      *)
+        physical_check "companion-$abi" unknown "not a declared ABI of this package"
+        continue
+        ;;
+    esac
+  fi
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    # Named in the report so nobody reads the green line as "both ABIs ran here".
+    physical_fact "not_executed_$abi" "$companion"
+    echo "[verify] $abi prebuild present; execution is out of scope on this runner"
+  fi
+done
+
 if [ "$rc" -ne 0 ]; then
   sed -e 's/^/  /' "$err" >&2
   echo "ERROR: $pkg does not run on this hardware" >&2

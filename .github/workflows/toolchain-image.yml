@@ -6,9 +6,12 @@ name: build toolchain images
 # only in the buildx cache, which makes the next `docker run` fail with a
 # confusing "Unable to find image locally".
 #
-# Two variants exist, matching the `toolchain:` value of a recipe:
-#   riscv64 - runs natively on riscv64 (qemu): the default, used by native recipes
-#   cross   - amd64 image with the riscv64 cross toolchain, used by cross recipes
+# The variants match the (toolchain, ABI) pair a recipe builds for (D43/V4):
+#   riscv64   - glibc, runs natively on riscv64 (qemu): the default, for native recipes
+#   musl      - musl, also riscv64-native: the runtime a musl artifact must be tested in
+#   cross     - amd64 image with the riscv64 glibc cross toolchain, for cross recipes
+#   cross-musl - the same image with the riscv64 musl cross toolchain added; a musl
+#                recipe builds here and still tests in `musl`
 #
 # Run it manually after changing docker/*.Dockerfile, or build and push the same
 # tags from a local docker (see README, "Container images").
@@ -36,9 +39,16 @@ jobs:
           - suffix: riscv64
             dockerfile: docker/riscv64-toolchain.Dockerfile
             platform: linux/riscv64
+          - suffix: musl
+            dockerfile: docker/riscv64-musl.Dockerfile
+            platform: linux/riscv64
           - suffix: cross
             dockerfile: docker/riscv64-cross.Dockerfile
             platform: linux/amd64
+          - suffix: cross-musl
+            dockerfile: docker/riscv64-cross.Dockerfile
+            platform: linux/amd64
+            buildargs: MUSL_CROSS=1
     steps:
       - uses: actions/checkout@v4
 
@@ -82,6 +92,7 @@ jobs:
           SUFFIX: ${{ matrix.suffix }}
           DOCKERFILE: ${{ matrix.dockerfile }}
           PLATFORM: ${{ matrix.platform }}
+          BUILDARGS: ${{ matrix.buildargs }}
         run: |
           set -euo pipefail
           # GHCR rejects uppercase repository names, so lowercase the owner.
@@ -94,6 +105,14 @@ jobs:
           # variant is addressed by its own suffix tag and by the sha tag.
           if [ -n "${EXTRA_TAG:-}" ] && [ "$SUFFIX" = "riscv64" ]; then
             tags+=(--tag "$image:$EXTRA_TAG")
+          fi
+          # A build arg is what makes `cross-musl` a different image out of the same
+          # Dockerfile; without it the tag would carry the glibc toolchain only and
+          # every musl cross build would fail on a missing linker.
+          build_args=()
+          if [ -n "${BUILDARGS:-}" ]; then
+            for arg in $BUILDARGS; do build_args+=(--build-arg "$arg"); done
+            echo "build args: ${build_args[*]}"
           fi
           echo "pushing:"
           printf '  %s\n' "${tags[@]}"
@@ -108,6 +127,7 @@ jobs:
           docker buildx build \
             --platform "$PLATFORM" \
             --file "$DOCKERFILE" \
+            "${build_args[@]+"${build_args[@]}"}" \
             --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
             "${tags[@]}" \

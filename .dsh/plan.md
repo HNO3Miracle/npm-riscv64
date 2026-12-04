@@ -1156,3 +1156,71 @@ rolldown 只需要交叉 gcc 做链接，不涉及该限制。
   `docs/ruyirepo-sync.md`、README「Publishing the support list」、spec §11 一段说明。
 * **尚未落地（需要用户操作）**：bot 账号与其 PAT（`RUYI_SYNC_TOKEN`）、7 个 variable、
   bot 与 reviewer 在两个目标仓库的权限；以及第一次真 PR 的验收。
+
+### D43 npm 依赖统一走组仓库；基线必须留在公网；配方按 ABI 派生子产物（计划见单独文件）
+
+* **问题**：两件事都卡在"地址从哪来"。
+  ① 构建期 `npm install` 没有统一来源：配方各自决定，需要本仓库发布的包（riscv64 binding）时只能
+  从公网绕一圈，形成"鸡生蛋"；② 同版本配方开始要产出多个 C 库（glibc/musl）的二进制，
+  而 `arch` 是字符串、矩阵只有一行、真机只有一台，形态接不住。
+* **决定**（完整计划与逐条论证见 `.dsh/组仓库依赖与多C库配方计划-2026-12-02.md`，决策 Q1–Q19；
+  实现步骤见 `.dsh/组仓库依赖与多C库实现步骤-2026-12-02.md`）：
+  * **N1 依赖镜像**：新增 `mirrors.yml`，npm 分三个角色——`dependencies`（组仓库，构建期安装）、
+    `baseline`（公网，我们发布的 tarball 所基于的上游发布）、`publish`（本仓库发布目标）。
+    渲染器生成 `.npmrc` 并把 `npm_config_registry` / `RUYI_NPM_{DEPENDENCIES,BASELINE,PUBLISH}`
+    交给每个容器；**不发任何公网兜底**，逃生门是显式的 `RUYI_MIRROR_NPM`（且只作用于依赖）。
+    **基线不可用环境变量覆盖**：group 里同名@版本就是我们改过的 tarball，且 group **不返回
+    `dist.integrity`**（2026-12-02 实测），基线若指 group，校验不是失败而是**被跳过**。
+    `scripts/check_mirrors.py` 按**上下文**双向判定（依赖步骤不许出现字面 registry；fetch 的基线
+    必须 host 正确且带摘要），注释不算代码。
+  * **N2 多 C 库**：`.stat` 增 `variants: [glibc, musl]`（声明即契约，推导降级为交叉校验）；
+    `Target.variant` + artifact 名 `<pkg>-<ver>-riscv64-<variant>`；矩阵按变体展开；
+    `build_key --variant` **必须**把变体名与产物 glob 入键（否则两变体共享键，musl 任务会恢复 glibc 产物）；
+    测试镜像按 ABI 绑定，不一致**硬报错**；musl **优先 cross**（V1/V3 已验证），qemu 原生兜底；
+    发布形态：多 prebuild 包（bufferutil / utf-8-validate）**一个包两个文件**，
+    平台包（rolldown binding）**按 ABI 分包**，`libc` 仍是单值。
+    阶段 0 实测修正：node-gyp-build 只认**两段目录名**，libc 写在**文件名标签**
+    （`bufferutil.glibc.node` / `.musl.node`），`prebuilds/linux-riscv64-musl/` 会被**忽略**。
+  * **主页/主仓数据**：`arch` 从字符串变数组（`["riscv64_glibc","riscv64_musl"]`），
+    仍是**一行一个版本**；顺序固定 glibc→musl；单 ABI 也是数组；`npm.md` 的 `base`/`patch`
+    改为 `[filename](URL)` 链接；JSON 保留裸 URL。
+* **已实现（2026-12-02，阶段 1）**：`mirrors.yml`、`scripts/mirrors.py`（解析/校验/覆盖/nerf-dart）、
+  `scripts/check_mirrors.py`（双向 lint + `mirrors.allow` 带理由）、`scripts/mirror_drill.py`（两段演练）、
+  渲染注入（`.npmrc` + 变量）、rolldown 基线与发布分离（`GLUE_URL` 走 baseline、
+  `{{registry}}` 填 `RUYI_NPM_PUBLISH`）、`build.yml` 的两道自查、`docs/recipe-spec.md` §13、README 一节；
+  测试 404 条（新增 56 条）。
+* **已实现（阶段 2–6，2026-12-02）**：
+  * 阶段 2：`arch` 数组落地（固定 glibc→musl 顺序、单 ABI 也成数组）、`npm.md` 的 `base`/`patch`
+    改为 `[filename](URL)`，表格按**渲染后文本**补宽（`[filename](URL)` 比可见文本长，按标签宽度补会留下歪掉的
+    分隔线）。JSON 仍保留裸 URL。
+  * 阶段 3：`variants` 数据模型 + 8 条校验、矩阵按变体展开、`build_key --variant`、测试镜像按 ABI 绑定
+    **且宿主侧断言**（问镜像"你提供哪个 libc"，不是本任务的变体就 `exit 1`）、rolldown 去掉 `-gnu` 硬编码；
+    **发布聚合**：build 任务只 build/test/上传 tree，新增每个配方一个 publish 任务（`needs` 全部变体）——
+    一个已发布的包就是"一个包"，两半必须在同一棵树上才成得成；聚合后用
+    `scripts/assert_variants.py` 断言"每个声明变体的 glob 至少命中一个文件、且没有未声明的变体"
+    （空 glob 在别处全是绿的）。
+  * 阶段 4：`docker/riscv64-musl.Dockerfile`（Alpine，构建期自证 loader + 小 C 程序链到 musl）、
+    `MUSL_CROSS=1` 的 cross 镜像（musl.cc 工具链 + `riscv64gc-unknown-linux-musl`）、`toolchain-image.yml`
+    两个新 tag；本地实建两者并对真镜像验证过宿主断言。工具链下载后来加固：可重试/可续传、sha256 钉死、
+    `MUSL_CROSS_URL`/`MUSL_CROSS_SHA256` 可覆盖（CI 首次失败是 runner 连不上 musl.cc，见 change-log §12），
+    并在构建期断言探针的 interpreter 是 `/lib/ld-musl-riscv64.so.1`。
+  * 阶段 5：三配方全部双 ABI。bufferutil / utf-8-validate 用**文件名标签**（`*.glibc.node` / `*.musl.node`），
+    rolldown 用**两个平台包**（`-gnu` / `-musl`）且**每 ABI 一个 binding 目录**（publish 按目录整打，
+    合并树里同目录会两个二进制互相串包）；每个 build/test 都断言"文件名的 ABI 与它真实链接的 C 库一致"。
+    L1 实测（qemu）：bufferutil、utf-8-validate 在 musl 镜像里建并跑通上游套件，`node-gyp-build` 解析到
+    `*.musl.node`；glibc 路径仍解析 `*.glibc.node`。rolldown musl 首跑就抓到两个真 bug：
+    `riscv.triple` 仍写死 gnu（cargo 因此编出 glibc 二进制）、以及 musl 检查用 `grep libc.so` 会和
+    glibc 的 `libc.so.6` 前缀撞车 —— 两处都已修。
+  * 附：组仓库会把个别版本重打成交残缺 tarball（`dist.integrity` 为空是其指纹），`npm install` 不报错、
+    运行期才缺文件。检测工具 `scripts/check_registry_holes.py`；recipes 用依赖级 `overrides` 钉住可用版本
+    （bufferutil/utf-8-validate → yargs 17.7.2，rolldown 测试 → esbuild 0.28.2），仓库修好后删除。
+    见 change-log §14。
+  * 阶段 6：`physical.variants`（三配方均 `[glibc]`）；真机侧读宿主 libc，与声明的集合不符按
+    **environment** 失败（这是机器问题不是产物问题）；报告新增 `host.libc` 与
+    `variants.{verified,unverified}`，摘要表写出"glibc (not musl)"并单列 "Partially verified"；
+    `commands/verify` 对另一 ABI 仍做**在场 + RISC-V 对象**检查（能查的照查，不能执行的写明不越界）。
+* **尚未落地 / 需用户处理**：推送与跑两段演练；`build toolchain images` 跑一次推四个 tag；
+  **Nexus group 里 hosted 的 `yargs@17.7.3` 是坏包**（缺 `build/index.cjs`、无 integrity → 校验静默跳过），
+  会让装 mocha 的测试步骤失败，需仓库方删掉/换成上游字节（详见
+  `.dsh/change-logs/组仓库依赖与多C库-2026-12-02.md` §7）；musl 真机 runner（有了只需把
+  `physical.variants` 改成 `[glibc, musl]`）；首次 musl 发布验收。

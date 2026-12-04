@@ -6,6 +6,8 @@ way GitHub Actions drives it (three-dot for pull requests, two-dot for pushes).
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import subprocess
@@ -15,6 +17,16 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+MIRRORS = (REPO_ROOT / "mirrors.yml").read_text(encoding="utf-8")
+
+
+def write_mirrors(root) -> None:
+    """A fixture repository is a repository: the renderer reads mirrors.yml."""
+    (Path(root) / "mirrors.yml").write_text(MIRRORS, encoding="utf-8")
+
+
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import detect_targets as dt  # noqa: E402
@@ -95,6 +107,7 @@ class DetectTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = GitFixture(Path(self.tmp.name))
         self.repo.write(TEMPLATE, "name: x\n")
+        self.repo.write("mirrors.yml", MIRRORS)
         self.repo.recipe("plain", "1.0.0")
         self.repo.recipe("@scope/demo", "2.0.0")
         self.repo.recipe("plain", "1.1.0")
@@ -240,9 +253,149 @@ class DetectOutputTests(unittest.TestCase):
             self.assertEqual(keys["publish"], "false")
             payload = json.loads(keys["targets"])
             self.assertEqual(payload[0]["pkg"], "@scope/demo")
-            self.assertEqual(payload[0]["slug"], "scope-demo/2.0.0")
-            self.assertEqual(payload[0]["artifact"], "scope-demo-2.0.0-riscv64")
+            self.assertEqual(payload[0]["slug"], "scope-demo/2.0.0/glibc")
+            self.assertEqual(payload[0]["variant"], "glibc")
+            self.assertEqual(payload[0]["recipe_artifact"], "scope-demo-2.0.0-riscv64")
+            self.assertEqual(payload[0]["artifact"], "scope-demo-2.0.0-riscv64-glibc")
             self.assertEqual(payload[0]["artifact_glob"], "build/*.node")
+
+
+class VariantExpansionTests(unittest.TestCase):
+    """One recipe directory, one matrix entry per declared ABI (D43/A1)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = GitFixture(Path(self.tmp.name))
+        self.repo.write(TEMPLATE, "name: x\n")
+        self.repo.write("mirrors.yml", MIRRORS)
+        self.packages = self.repo.root / "packages"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def add(self, pkg: str, ver: str, stat: str) -> None:
+        base = f"packages/{pkg}/{ver}"
+        self.repo.write(f"{base}/.stat", stat)
+        self.repo.write(f"{base}/commands/build", "echo build\n")
+        self.repo.write(f"{base}/commands/test", "echo test\n")
+
+    def payloads(self) -> list[dict]:
+        targets = rl.variant_targets(
+            self.packages, [rl.Target(pkg="demo", ver="1.0.0", path=self.packages / "demo" / "1.0.0")]
+        )
+        import yaml
+
+        return [
+            dt.target_payload(target, yaml.safe_load((target.path / ".stat").read_text()))
+            for target in targets
+        ]
+
+    def test_a_single_abi_recipe_is_one_entry(self):
+        self.add("demo", "1.0.0", STAT.format(ver="1.0.0", name="demo"))
+        entries = self.payloads()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["variant"], "glibc")
+
+    def test_two_abis_are_two_entries_in_fixed_order(self):
+        self.add(
+            "demo",
+            "1.0.0",
+            """\
+upstream:
+  repo: https://github.com/example/demo
+  ref: v1.0.0
+variants: [glibc, musl]
+artifacts:
+  glibc: prebuilds/linux-riscv64/*.glibc.node
+  musl: prebuilds/linux-riscv64/*.musl.node
+npm_publish:
+  - role: main
+    name: "@demo/demo"
+    version: 1.0.0
+    dir: .
+""",
+        )
+        entries = self.payloads()
+        self.assertEqual([entry["variant"] for entry in entries], ["glibc", "musl"])
+        self.assertEqual(
+            [entry["artifact"] for entry in entries],
+            ["demo-1.0.0-riscv64-glibc", "demo-1.0.0-riscv64-musl"],
+        )
+        # The publish job collects the recipe, so that name must not carry a variant.
+        self.assertEqual({entry["recipe_artifact"] for entry in entries}, {"demo-1.0.0-riscv64"})
+        self.assertEqual(
+            [entry["artifact_glob"] for entry in entries],
+            ["prebuilds/linux-riscv64/*.glibc.node", "prebuilds/linux-riscv64/*.musl.node"],
+        )
+
+    def test_the_declaration_decides_the_order_not_the_writer(self):
+        self.add(
+            "demo",
+            "1.0.0",
+            """\
+upstream:
+  repo: https://github.com/example/demo
+  ref: v1.0.0
+variants: [musl, glibc]
+artifacts:
+  glibc: g/*.glibc.node
+  musl: m/*.musl.node
+npm_publish:
+  - role: main
+    name: "@demo/demo"
+    version: 1.0.0
+    dir: .
+""",
+        )
+        self.assertEqual([entry["variant"] for entry in self.payloads()], ["glibc", "musl"])
+
+
+class PublishPayloadTests(unittest.TestCase):
+    """The publish job is one entry per recipe, whatever the ABI count (D43/A1)."""
+
+    def test_one_abi_is_one_publish_entry(self):
+        payload = [
+            {"pkg": "demo", "ver": "1.0.0", "dir": "packages/demo/1.0.0",
+             "slug": "demo/1.0.0/glibc", "variant": "glibc",
+             "recipe_artifact": "demo-1.0.0-riscv64", "toolchain": "native", "mode": "build"}
+        ]
+        entries = dt.recipe_payloads(payload)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["variants"], ["glibc"])
+        self.assertEqual(entries[0]["slug"], "demo/1.0.0")
+        self.assertEqual(entries[0]["recipe_artifact"], "demo-1.0.0-riscv64")
+
+    def test_two_abis_collapse_into_one_publish_entry(self):
+        payload = [
+            {"pkg": "demo", "ver": "1.0.0", "dir": "packages/demo/1.0.0",
+             "slug": f"demo/1.0.0/{variant}", "variant": variant,
+             "recipe_artifact": "demo-1.0.0-riscv64", "toolchain": "native", "mode": "build"}
+            for variant in ("glibc", "musl")
+        ]
+        entries = dt.recipe_payloads(payload)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["variants"], ["glibc", "musl"])
+
+    def test_a_build_anywhere_makes_the_recipe_a_build(self):
+        # If one variant has to be compiled, the tree is compiled - the other variant's
+        # restored tree is merged with it, not published alone.
+        payload = [
+            {"pkg": "demo", "ver": "1.0.0", "dir": "d", "slug": "demo/1.0.0/glibc",
+             "variant": "glibc", "recipe_artifact": "demo-1.0.0-riscv64", "mode": "publish"},
+            {"pkg": "demo", "ver": "1.0.0", "dir": "d", "slug": "demo/1.0.0/musl",
+             "variant": "musl", "recipe_artifact": "demo-1.0.0-riscv64", "mode": "build"},
+        ]
+        self.assertEqual(dt.recipe_payloads(payload)[0]["mode"], "build")
+
+    def test_recipes_stay_separate_and_sorted(self):
+        payload = [
+            {"pkg": "b", "ver": "1.0.0", "dir": "d", "slug": "b/1.0.0/glibc",
+             "variant": "glibc", "recipe_artifact": "b-1.0.0-riscv64", "mode": "build"},
+            {"pkg": "a", "ver": "2.0.0", "dir": "d", "slug": "a/2.0.0/glibc",
+             "variant": "glibc", "recipe_artifact": "a-2.0.0-riscv64", "mode": "build"},
+        ]
+        entries = dt.recipe_payloads(payload)
+        self.assertEqual([entry["pkg"] for entry in entries], ["a", "b"])
 
 
 class BuildInputNarrowingTests(unittest.TestCase):
@@ -265,6 +418,7 @@ class BuildInputNarrowingTests(unittest.TestCase):
             if path.is_file() and path.suffix in {".py", ".sh", ".mjs"}:
                 self.repo.write(f"scripts/{path.name}", path.read_text(encoding="utf-8"))
         self.repo.write(TEMPLATE, (REPO_ROOT / TEMPLATE).read_text(encoding="utf-8"))
+        self.repo.write("mirrors.yml", MIRRORS)
         self.repo.recipe("plain", "1.0.0")
         self.repo.recipe("@scope/demo", "2.0.0")
         base = self.repo.commit("base")
@@ -337,11 +491,14 @@ class BuildInputNarrowingTests(unittest.TestCase):
         )
         saved = dict(os.environ)
         os.environ.update(env)
+        buffer = io.StringIO()
         try:
-            code = dt.main(cwd=self.root)
+            with contextlib.redirect_stdout(buffer):
+                code = dt.main(cwd=self.root)
         finally:
             os.environ.clear()
             os.environ.update(saved)
+        self.last_stdout = buffer.getvalue()
         self.assertEqual(code, 0)
         keys = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
         return json.loads(keys["targets"])
@@ -423,6 +580,50 @@ class BuildInputNarrowingTests(unittest.TestCase):
             sorted((entry["pkg"], entry["ver"], entry["mode"]) for entry in payload),
             [(pkg, ver, "publish") for pkg, ver in self.everything],
         )
+
+    def test_a_manual_run_without_republish_says_why_publishing_is_absent(self):
+        # The user-visible symptom of the D5 gate is a *skipped* publish job, which says
+        # nothing on its own. Six passing build jobs next to a silent skip is exactly the
+        # shape that reads like "publishing is broken", so the run has to explain itself.
+        self.insert_after_step_start("build", "echo probe-build")
+        payload = self.run_main(event="workflow_dispatch", before="")
+        self.assertTrue(payload, "a recipe change should still build")
+        self.assertIn("::notice title=publish skipped::", self.last_stdout)
+        self.assertIn("republish=true", self.last_stdout)
+        self.assertIn("were built but nothing will be delivered", self.last_stdout)
+
+    def test_a_push_does_not_claim_publishing_is_skipped(self):
+        self.insert_after_step_start("build", "echo probe-build")
+        payload = self.run_main(event="push", before=self.repo_previous_commit())
+        self.assertTrue(payload)
+        self.assertNotIn("::notice title=publish skipped::", self.last_stdout)
+
+    def test_a_pull_request_says_the_merge_is_the_gate(self):
+        # A pull request that really builds something: six green jobs and no publish, which
+        # is the run somebody reads as a broken publish step.
+        self.insert_after_step_start("build", "echo probe-build")
+        payload = self.run_main(event="pull_request", before="")
+        self.assertTrue(payload)
+        self.assertIn("::notice title=publish skipped::", self.last_stdout)
+        self.assertIn("never a pull request", self.last_stdout)
+
+    def test_a_run_with_nothing_to_build_says_nothing(self):
+        # An empty run needs no explanation: there is nothing to build *and* nothing to
+        # deliver, so an annotation would only add noise.
+        self.insert_after_step_start("publish", 'echo "[publish] replaced"')
+        payload = self.run_main(event="pull_request", before="")
+        self.assertEqual(payload, [])
+        self.assertNotIn("::notice title=publish skipped::", self.last_stdout)
+
+    def test_skip_publish_variable_is_named_when_it_is_set(self):
+        self.insert_after_step_start("build", "echo probe-build")
+        os.environ["SKIP_PUBLISH"] = "true"
+        try:
+            payload = self.run_main(event="workflow_dispatch", before="")
+        finally:
+            del os.environ["SKIP_PUBLISH"]
+        self.assertTrue(payload)
+        self.assertIn("SKIP_PUBLISH is set", self.last_stdout)
 
     def test_new_branch_still_rebuilds_everything(self):
         # No base commit to compare with: fall back to building every recipe.

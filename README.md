@@ -49,7 +49,11 @@ packages/<pkg>/<version>/.stat      recipe: source, patches, build/test commands
 * The hardware run is the last question and the least urgent one: it asks whether the
   *published* package installs and works on real silicon, after the fact, and never
   gates a build or a publish. It runs no containers of its own (the runner it uses is
-  already one), and it installs what a user would install - not the build tree.
+  already one), and it installs what a user would install - not the build tree. One
+  runner provides one C library, so a package that ships two ABIs is verified on the
+  ABI that runner can execute and the rest is reported as *not verified*
+  (`physical.variants`, `variants.unverified` in the report) rather than folded into a
+  green light.
 
 ### One recipe through both layers
 
@@ -65,12 +69,15 @@ repository.
      ├──> .rendered/action/    action.yml + steps/{fetch,patch,build,test,publish}.sh
      └──> physical-action/     action.yml + steps/install.sh, physical.sh, verify.sh
 
-  simulated pipeline - .github/workflows/build.yml, one matrix job per recipe
+  simulated pipeline - .github/workflows/build.yml
+    A  matrix job per (recipe, ABI): a recipe that declares variants: [glibc, musl]
+       is two jobs, one package
     1  fetch    the upstream tree: clone at the ref .stat pins      commands/fetch
     2  patch    the recipe's patches/*.patch, when it has any       commands/patch
-    3  build    inside the riscv64 image                            commands/build
-    4  test     inside the riscv64 image                            commands/test
+    3  build    inside the image of its toolchain and ABI           commands/build
+    4  test     inside the runtime of that ABI (a mismatch fails)   commands/test
     5  cache    hit -> restore the tree; miss -> upload it          the build key
+    B  one publish job per recipe, after every ABI of it is built
     6  publish  npm publish --force, then read back what is served  commands/publish
     7  report   publish-reports/<pkg>.json: {digest, served}        steps/publish.sh
        artifact: whatever .stat artifacts.path names - a prebuild, a binding package,
@@ -85,6 +92,11 @@ repository.
    11  verify   the recipe's own proof that it works here           commands/verify
    12  report   physical-report-<pkg>.json + the job summary        physical.sh
 ```
+
+Publishing waits for every ABI of the recipe because a published package is one
+package: two prebuilds of the same version ship together in one tarball, and rolldown's
+wrapper lists both platform packages (`scripts/assert_variants.py` checks that the
+assembled tree really holds one artifact per declared ABI before anything is published).
 
 Every recipe takes exactly this path; what differs between them is only what the
 recipe says: which snippets it carries (`commands/patch` exists only for recipes with
@@ -174,30 +186,52 @@ command, so no recipe is rebuilt, while recipe changes always rebuild. See
 
 ## Container images
 
-There are two, matching the `toolchain:` value of a recipe:
+There are four, matching the **(toolchain, ABI)** pair a recipe builds for - a recipe
+that declares `variants: [glibc, musl]` needs both:
 
 | image | used by | contents |
 | --- | --- | --- |
-| `npm-riscv64-toolchain:riscv64` | `native` recipes (default) | riscv64 base, node, node-gyp, native build tools |
-| `npm-riscv64-toolchain:cross` | `cross` recipes | amd64 base, pinned rust toolchain + `riscv64-linux-gnu` gcc, cross linker env |
+| `npm-riscv64-toolchain:riscv64` | `native` glibc (default) | riscv64 Debian base, node, node-gyp, native build tools |
+| `npm-riscv64-toolchain:musl` | `native` musl | riscv64 Alpine base, node, build-base; **the runtime a musl artifact is tested in** |
+| `npm-riscv64-toolchain:cross` | `cross` glibc | amd64 base, pinned rust toolchain + `riscv64-linux-gnu` gcc, cross linker env |
+| `npm-riscv64-toolchain:cross-musl` | `cross` musl | the same, plus the `riscv64-linux-musl` toolchain (`MUSL_CROSS=1`, downloaded from `musl.cc` and checksum-verified) |
 
-A cross recipe builds in the first image's amd64 counterpart and *tests* in the
-riscv64 one, so the artifact is still executed on the target CPU. Neither image is
-built on every run: build them once, publish them, and let CI pull them.
+A cross recipe builds in its amd64 image and *tests* in the riscv64 runtime of the ABI
+it built, so the artifact is still executed on the target CPU with the loader it links
+against. That pairing is not a convention the workflow hopes for: the action asks the
+test image which libc it provides and fails the job when the answer is not this job's
+variant, before anything is built. Neither image is built on every run: build them
+once, publish them, and let CI pull them.
 
 ```bash
 # local builds (the riscv64 one needs qemu binfmt, or docker buildx --platform)
 docker build --platform linux/riscv64 \
   -f docker/riscv64-toolchain.Dockerfile \
   -t ghcr.io/<owner>/npm-riscv64-toolchain:riscv64 .
+docker build --platform linux/riscv64 \
+  -f docker/riscv64-musl.Dockerfile \
+  -t ghcr.io/<owner>/npm-riscv64-toolchain:musl .
 docker build --platform linux/amd64 \
   -f docker/riscv64-cross.Dockerfile \
   -t ghcr.io/<owner>/npm-riscv64-toolchain:cross .
+# the same Dockerfile, with the musl cross toolchain added. This is the one build that
+# reaches outside Debian and Rust (the toolchain comes from musl.cc); if the host is not
+# reachable from where you build, point it at a mirror of the same tarball instead of
+# editing the Dockerfile.
+docker build --platform linux/amd64 \
+  -f docker/riscv64-cross.Dockerfile \
+  --build-arg MUSL_CROSS=1 \
+  -t ghcr.io/<owner>/npm-riscv64-toolchain:cross-musl .
+# ...with a mirror:
+#   --build-arg MUSL_CROSS_URL=<mirror of riscv64-linux-musl-cross.tgz> \
+#   --build-arg MUSL_CROSS_SHA256=<its sha256>
 
 # publish them (needs a token with write:packages)
 echo "$GH_TOKEN" | docker login ghcr.io -u <owner> --password-stdin
 docker push ghcr.io/<owner>/npm-riscv64-toolchain:riscv64
+docker push ghcr.io/<owner>/npm-riscv64-toolchain:musl
 docker push ghcr.io/<owner>/npm-riscv64-toolchain:cross
+docker push ghcr.io/<owner>/npm-riscv64-toolchain:cross-musl
 ```
 
 `ghcr.io/<owner>/...` must be lowercase, so `RuyiRepo` becomes `ruyirepo`. The
@@ -205,10 +239,10 @@ docker push ghcr.io/<owner>/npm-riscv64-toolchain:cross
 (`Actions -> build toolchain images -> Run workflow`); run it again whenever a
 `docker/*.Dockerfile` changes.
 
-CI resolves the build image as `vars.RISCV_IMAGE` when set, otherwise
-`ghcr.io/${{ github.repository_owner }}/npm-riscv64-toolchain:riscv64`, and the
-cross image as `vars.RISCV_CROSS_IMAGE` or (from a custom `RISCV_IMAGE`) the same
-repository with the `:cross` tag. Both are pulled before the build; the cross image
+CI resolves the build image from the job's (toolchain, ABI): `vars.RISCV_IMAGE`
+(glibc) or `vars.RISCV_MUSL_IMAGE` (musl) for native, `vars.RISCV_CROSS_IMAGE` /
+`vars.RISCV_MUSL_CROSS_IMAGE` for cross, each falling back to the matching tag in
+`ghcr.io/${{ github.repository_owner }}/npm-riscv64-toolchain`. Both are pulled before the build; the cross image
 only by the jobs that use it. It only authenticates when a `GHCR_TOKEN` secret is set: a public
 package pulls anonymously, and logging in with the wrong token turns a public image
 into `403 Forbidden` (docker never falls back to anonymous once credentials exist).
@@ -388,6 +422,41 @@ Two things a self-hosted runner changes about the build:
   workspace belongs to it too; a runner started as a system service with a different
   uid than the checkout can leave unreadable files. `./svc.sh install "$USER"` keeps
   them the same - and the same rule applies to the daemon host in the `DOCKER_HOST` case.
+
+## Where npm packages come from
+
+`mirrors.yml` at the repository root is the one place that says where a build reads npm
+packages, because two different addresses are involved and mixing them up is invisible:
+
+* **dependencies** - what `npm install` resolves while building or testing - come from
+  the group repository, so a recipe that needs a package this project publishes itself
+  (the riscv64 binding of a wrapper, say) finds it without reaching the public registry.
+  The rendered action writes one `.npmrc` and hands every container
+  `npm_config_registry` and `RUYI_NPM_DEPENDENCIES`.
+* **baselines** - upstream's own published release our tarball is built on - stay on
+  `registry.npmjs.org`. We republish under upstream's own name and version, so in a group
+  that name@version resolves to *our* modified tarball, and the group reports no
+  `dist.integrity` for the copies it serves itself, which would turn the checksum check
+  into a skipped one rather than a failed one. The baseline takes no environment override;
+  moving it is an edit to `mirrors.yml` and a review. The same missing-integrity
+  fingerprint is how a *repacked* upstream version shows up - one that resolves, downloads
+  and then fails on a file that was not in the tarball (`scripts/check_registry_holes.py`
+  lists those, and the recipes pin around them until the registry is repaired).
+
+```bash
+python3 scripts/check_mirrors.py         # both directions, on every pull request
+python3 scripts/mirrors.py --show        # what the build will actually use
+```
+
+A dependency that names a registry itself, a baseline pointed at the group, or an
+exception without a stated reason all fail the check. Cargo crates, rustup, apt,
+container images and git clones keep their upstreams; `out_of_scope` in `mirrors.yml`
+lists them so the check can tell "not wired" from "forgotten".
+
+To rehearse the wiring, run the workflow manually with `mirror_drill=dependencies` (block
+upstream: installs must still work) and then `mirror_drill=baseline` (block the group: the
+fetch must fail loudly). Both are described in `docs/recipe-spec.md` §13.
+
 
 ## Publishing
 

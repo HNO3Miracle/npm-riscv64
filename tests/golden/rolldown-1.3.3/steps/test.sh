@@ -15,14 +15,29 @@
 #      package, and a binding inside the wrapper would be published for every CPU;
 #   3. the platform package packs exactly manifest + README + binary, the shape of
 #      upstream's own platform tarballs, and the package a consumer installs resolves
-#      the binding through @rolldown/binding-linux-riscv64-gnu (the loader's riscv64
-#      branch) rather than through dist/.
+#      the binding through @rolldown/binding-linux-riscv64-<gnu|musl> (the loader's
+#      riscv64 branch) rather than through dist/; the suffix follows RISCV_LIBC.
 set -euo pipefail
 
+# Which ABI this job built. The names below follow from it: napi-rs spells the C library
+# "gnu" (glibc) or "musl" in both the package name and the binary name, and that spelling
+# is not ours to choose - upstream's loader looks the package up by that name, so a
+# guessed suffix would be a package nobody installs (D43/V6).
+libc_triple() {
+  case "${RISCV_LIBC:-glibc}" in
+    glibc) echo gnu ;;
+    musl) echo musl ;;
+    *) echo "ERROR: RISCV_LIBC=${RISCV_LIBC} is not a known ABI" >&2; exit 1 ;;
+  esac
+}
+ABI="$(libc_triple)"
+
 WRAPPER="out/rolldown"
-BINDING_DIR="out/binding"
-BINDING_NAME="rolldown-binding.linux-riscv64-gnu.node"
-BINDING_PKG="@rolldown/binding-linux-riscv64-gnu"
+# One directory per ABI (see commands/build): the published platform package packs its
+# directory wholesale, so the two bindings must never share one.
+BINDING_DIR="out/binding-${RISCV_LIBC:-glibc}"
+BINDING_NAME="rolldown-binding.linux-riscv64-$ABI.node"
+BINDING_PKG="@rolldown/binding-linux-riscv64-$ABI"
 ARTIFACT="$BINDING_DIR/$BINDING_NAME"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
@@ -33,6 +48,15 @@ fail() { echo "ERROR: $*" >&2; exit 1; }
 recipe_dir="${RECIPE_DIR:-}"
 [ -n "$recipe_dir" ] || fail "RECIPE_DIR is not set; this step reads its config from the recipe"
 expected_version="$(basename "$recipe_dir")"
+
+# The manifest this step packs has to be the manifest the publish step would write, and
+# that includes where it will be published: a copy of the upstream address here made
+# "npm pack" claim registry.npmjs.org while the publish went to this project's registry
+# (.dsh/plan.md D43-M7). The value is handed in by the workflow, from the recipe's own
+# publish target.
+publish_registry="${RUYI_NPM_PUBLISH:-}"
+[ -n "$publish_registry" ] || fail "RUYI_NPM_PUBLISH is not set; the packed manifest has to name the publish registry"
+libc="${RISCV_LIBC:-glibc}"
 
 echo "== riscv64 binding"
 [ -f "$ARTIFACT" ] || fail "missing $ARTIFACT (the build step places it there)"
@@ -62,10 +86,10 @@ cp "$ARTIFACT" "$work/binding/"
 render() {
   sed -e "s|{{name}}|$BINDING_PKG|" \
       -e "s|{{version}}|$version|" \
-      -e "s|{{registry}}|https://registry.npmjs.org/|" \
+      -e "s|{{registry}}|$publish_registry|" \
       -e "s|{{os}}|linux|" \
       -e "s|{{cpu}}|riscv64|" \
-      -e "s|{{libc}}|glibc|" \
+      -e "s|{{libc}}|$libc|" \
       -e "s|{{main}}|$BINDING_NAME|" \
       "$1"
 }
@@ -116,7 +140,7 @@ cp "$recipe_dir/tests/package.json" "$work/app/package.json"
 (
   cd "$work/app"
   npm install --no-audit --no-fund --no-package-lock --ignore-scripts \
-    vitest "rolldown-$version.tgz" "rolldown-binding-linux-riscv64-gnu-$version.tgz" >/dev/null
+    vitest "rolldown-$version.tgz" "rolldown-binding-linux-riscv64-$ABI-$version.tgz" >/dev/null
 )
 
 installed="$work/app/node_modules/$BINDING_PKG"

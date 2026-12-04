@@ -21,6 +21,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,8 @@ import textwrap
 import threading
 import unittest
 from pathlib import Path
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -121,10 +124,19 @@ def read(path):
     return Path(path).read_text(encoding="utf-8")
 
 
+MIRRORS = (ROOT / "mirrors.yml").read_text(encoding="utf-8")
+
+
+def write_mirrors(root) -> None:
+    """A fixture repository is a repository: the renderer reads mirrors.yml."""
+    (Path(root) / "mirrors.yml").write_text(MIRRORS, encoding="utf-8")
+
+
 class PhysicalTemplateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dsh-physical-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_mirrors(self.tmp)
         stage_recipe(self.tmp)
 
     def test_the_action_only_installs_and_verifies(self):
@@ -133,9 +145,9 @@ class PhysicalTemplateTests(unittest.TestCase):
         text = read(action)
         # GitHub expressions (`${{ inputs.plan }}`) stay in the output by design; a
         # template placeholder that survived looks like `{{pkg.name}}`.
-        leftovers = [m for m in __import__("re").findall(r"(?<!\$)\{{[a-zA-Z_.]+\}}", text)]
+        leftovers = [m for m in re.findall(r"(?<!\$)\{{[a-zA-Z_.]+\}}", text)]
         self.assertEqual(leftovers, [], "the rendered action still holds a placeholder")
-        doc = __import__("yaml").safe_load(text)
+        doc = yaml.safe_load(text)
         names = [step.get("name") for step in doc["runs"]["steps"]]
         self.assertEqual(names, ["verify on hardware"], names)
         step = doc["runs"]["steps"][0]
@@ -165,6 +177,82 @@ class PhysicalTemplateTests(unittest.TestCase):
         self.assertIn("installed by the recipe", rendered)
         # The generated step's machinery must be gone, not merely preceded.
         self.assertNotIn("PHYSICAL_EXPECTED_INTEGRITY", rendered)
+
+    def test_the_hardware_run_is_told_which_abis_it_may_verify(self):
+        # One runner is one runtime. A recipe that ships two prebuilds and scopes the
+        # hardware run to one has to say so, or the report becomes one green light
+        # standing in for two ABIs (D43, stage 6).
+        # The two-variant recipe is written in one pass: the artifacts shape has to
+        # switch together with the declaration, or the recipe is invalid.
+        stat = self.tmp / "packages" / "demo" / "1.0.0" / rl.STAT_FILE
+        stat.write_text(
+            textwrap.dedent(
+                """\
+                upstream:
+                  repo: https://github.com/example/demo
+                  ref: v1.0.0
+
+                variants: [glibc, musl]
+                artifacts:
+                  glibc: build/Release/*.glibc.node
+                  musl: build/Release/*.musl.node
+
+                npm_publish:
+                  - role: main
+                    name: "@demo/demo"
+                    version: 1.0.0
+                    dir: .
+                    generate_manifest: true
+
+                physical:
+                  registry: https://registry.example.test/
+                  auth: none
+                  source: registry
+                  variants: [glibc]
+                """
+            ),
+            encoding="utf-8",
+        )
+        outputs = render_physical(self.tmp)
+        action = read(outputs["action.yml"])
+        self.assertIn('PHYSICAL_VARIANTS: "glibc"', action)
+        self.assertIn('PHYSICAL_UNVERIFIED_VARIANTS: "musl"', action)
+        wrapper = read(outputs["steps/physical.sh"])
+        self.assertIn('PHYSICAL_VARIANTS="${PHYSICAL_VARIANTS:-glibc}"', wrapper)
+        self.assertIn('PHYSICAL_UNVERIFIED_VARIANTS="${PHYSICAL_UNVERIFIED_VARIANTS:-musl}"', wrapper)
+        # The gate compares the host's libc with what the recipe asked for, and calls it
+        # an environment problem - not a broken artifact.
+        self.assertIn('physical_fact libc "$host_libc"', wrapper)
+        self.assertIn("One runner cannot execute another ABI's binary", wrapper)
+        # And the report keeps the distinction.
+        self.assertIn("variants: {", wrapper)
+        self.assertIn("unverified:", wrapper)
+
+    def test_every_local_declaration_in_the_wrapper_is_initialised(self):
+        # `local x` declares a variable *unset*, and the wrapper runs under `set -u`, so a
+        # bare declaration read before its assignment aborts the step
+        # ("model: unbound variable") - which is how the first real hardware rehearsal
+        # failed. The rule is simple enough to state: declare with a value.
+        wrapper = (ROOT / "scripts" / "physical_template.sh").read_text(encoding="utf-8")
+        bare = []
+        for number, line in enumerate(wrapper.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped.startswith("local "):
+                continue
+            # Values can contain spaces (`${X:-$(uname -m)}`, "..."), so collapse them
+            # before splitting - otherwise this test reports the space in a value.
+            body = re.sub(r"\$(?:\([^)]*\)|\{[^}]*\})", "V", stripped)
+            body = re.sub(r'"[^"]*"', "V", body)
+            body = re.sub(r"'[^']*'", "V", body)
+            for part in body[len("local "):].split():
+                if "=" not in part:
+                    bare.append("%s (line %d)" % (part, number))
+        self.assertEqual(bare, [], "these locals are declared without a value: %s" % bare)
+
+    def test_a_single_abi_recipe_promises_no_unverified_variant(self):
+        outputs = render_physical(self.tmp)
+        wrapper = read(outputs["steps/physical.sh"])
+        self.assertIn('PHYSICAL_UNVERIFIED_VARIANTS="${PHYSICAL_UNVERIFIED_VARIANTS:-}"', wrapper)
 
     def test_the_docker_less_contract_is_stated_where_it_is_written(self):
         # The runner is a container and docker-in-docker is unproven on it, so no step
@@ -338,6 +426,7 @@ class PhysicalConfigValidationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dsh-physical-stat-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_mirrors(self.tmp)
 
     def _stat_problems(self, text):
         """The validator's answer for a stat file: a list of problems, empty when fine."""
@@ -495,6 +584,7 @@ class InstallStepTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="dsh-install-step-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_mirrors(self.tmp)
         stage_recipe(self.tmp)
         self.outputs = render_physical(self.tmp)
         self.install = self.outputs["steps/install.sh"]
@@ -752,6 +842,42 @@ class PlanHelperTests(unittest.TestCase):
         self.assertIn("`demo@1.0.0`", result.stdout)
         self.assertIn("execute", result.stdout)
         self.assertIn("load: illegal instruction", result.stdout)
+
+    def test_the_summary_says_which_abi_was_not_verified(self):
+        # A two-ABI package verified on a one-libc runner is *partially* verified, and
+        # the summary has to say the word - a bare "ok" row would read as "both ABIs
+        # ran here" (D43, stage 6).
+        self.write_report(
+            {
+                "pkg": "bufferutil",
+                "ver": "4.2.0",
+                "verdict": "ok",
+                "variants": {"verified": ["glibc"], "unverified": ["musl"]},
+                "host": {"uname_m": "riscv64", "libc": "glibc"},
+            },
+            name="physical-report-bufferutil.json",
+        )
+        result = self.run_helper("--summary", str(self.reports))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("glibc (not musl)", result.stdout)
+        self.assertIn("Partially verified", result.stdout)
+        self.assertIn("verified glibc, not verified musl", result.stdout)
+
+    def test_a_fully_verified_package_gets_no_partial_note(self):
+        self.write_report(
+            {
+                "pkg": "demo",
+                "ver": "1.0.0",
+                "verdict": "ok",
+                "variants": {"verified": ["glibc"], "unverified": []},
+                "host": {"uname_m": "riscv64"},
+            },
+            name="physical-report-demo.json",
+        )
+        result = self.run_helper("--summary", str(self.reports))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Partially verified", result.stdout)
+        self.assertNotIn("(not ", result.stdout)
 
     def test_a_failure_makes_the_verdict_step_fail(self):
         self.write_report({"pkg": "demo", "ver": "1.0.0", "verdict": "ok"}, name="a.json")
@@ -1016,7 +1142,7 @@ class ScopeSlugTests(unittest.TestCase):
         target = rl.Target(pkg="@scope/demo", ver="2.0.0", path=Path("/tmp/x"))
         self.assertNotIn("/", target.artifact_name)
         self.assertNotIn("@", target.artifact_name)
-        self.assertEqual(target.artifact_name, "scope-demo-2.0.0-riscv64")
+        self.assertEqual(target.artifact_name, "scope-demo-2.0.0-riscv64-glibc")
 
 
 class RealRecipeTests(unittest.TestCase):

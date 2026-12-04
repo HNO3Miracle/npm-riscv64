@@ -17,6 +17,13 @@ suite, then the prebuild loaded with node_modules/build removed), and the result
 file is a RISC-V ELF named prebuilds/linux-riscv64/bufferutil.node, which is exactly what
 node-gyp-build resolves there.
 
+Scope: this is the glibc prebuild only, which is what upstream's own CI can produce
+(the tag builds are plain ubuntu runners). The recipe in this repository builds the same
+source for musl as well and ships both files, tagged `.glibc` / `.musl` in the same
+`prebuilds/linux-riscv64/` directory so node-gyp-build can tell them apart. A musl
+prebuild upstream would need a musl-capable runner or container; that is a separate,
+larger conversation with the maintainers, so it is not smuggled into this patch.
+
 Note: this patch is NOT applied by the composite action in this repository (see
 .dsh/plan.md D34). It is kept here so the increment can be submitted upstream as is.
 

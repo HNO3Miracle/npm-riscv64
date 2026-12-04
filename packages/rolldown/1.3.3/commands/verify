@@ -46,8 +46,15 @@ assert.deepStrictEqual(
 emit('check', 'wrapper-is-javascript', 'ok', 'no .node file inside the wrapper');
 
 // 2. The binding arrives because the wrapper lists it as an optional dependency - that
-//    is how a consumer on this platform gets a binary at all.
-const bindingName = '@rolldown/binding-linux-riscv64-gnu';
+//    is how a consumer on this platform gets a binary at all. napi-rs spells the ABI
+//    `gnu`/`musl`, and which one this runner gets is decided by npm matching the host's
+//    libc: the recipe says which ABI the run verifies (PHYSICAL_VARIANTS), so the
+//    expected package name follows from it instead of being written down twice.
+const abi = ({ glibc: 'gnu', musl: 'musl' })[
+  (process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0]
+];
+assert.ok(abi, `unknown ABI in PHYSICAL_VARIANTS: ${process.env.PHYSICAL_VARIANTS}`);
+const bindingName = `@rolldown/binding-linux-riscv64-${abi}`;
 const bindingDir = path.join(consumer, 'node_modules', ...bindingName.split('/'));
 assert.ok(
   fs.existsSync(bindingDir),
@@ -111,3 +118,34 @@ if [ -z "$binding" ]; then
   exit 14
 fi
 physical_elf "$binding" || exit 14
+
+# Only one ABI can be *executed* here - this machine provides one C library, and the
+# wrapper reports the other as not verified. The other platform package is still
+# installed (both are optional dependencies and npm installs the one whose libc
+# matches, so it usually is *not*), and what can be checked without executing it is
+# presence and architecture. A package that shipped one binding while the wrapper
+# promises two must not pass this run unnoticed.
+executed_abi="$(basename "$binding")"
+case "$executed_abi" in
+  *-gnu.node) executed_abi="gnu" ;;
+  *-musl.node) executed_abi="musl" ;;
+esac
+for abi in gnu musl; do
+  companion="$consumer/node_modules/@rolldown/binding-linux-riscv64-$abi/rolldown-binding.linux-riscv64-$abi.node"
+  [ -f "$companion" ] || {
+    # Not installed is the normal case for the other ABI: npm skipped it because this
+    # host does not match its libc. Recorded, so the report does not read as a check
+    # that ran.
+    physical_check "companion-$abi" unknown "not installed here (optional dependency for the other libc)"
+    continue
+  }
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    physical_fact "not_executed_$abi" "$companion"
+    echo "[verify] $abi binding present; execution is out of scope on this runner"
+  fi
+done
