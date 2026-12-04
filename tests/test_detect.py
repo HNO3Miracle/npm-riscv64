@@ -7,6 +7,7 @@ way GitHub Actions drives it (three-dot for pull requests, two-dot for pushes).
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import io
 import json
 import os
@@ -348,6 +349,77 @@ npm_publish:
 """,
         )
         self.assertEqual([entry["variant"] for entry in self.payloads()], ["glibc", "musl"])
+
+
+class PublishArtifactPatternTests(unittest.TestCase):
+    """The publish job finds its variant trees *by name*; both sides must agree.
+
+    A publish run once failed with "no build tree was uploaded" for all three recipes
+    while every build job was green: the job collected `<recipe>-tree-*`, the
+    single-variant name from before a build job produced one ABI, while the trees are
+    uploaded as `<recipe>-<variant>-tree-<key>` (recipe_lib.Target.artifact_name). Six
+    green jobs followed by "nothing was uploaded" is exactly what a name mismatch looks
+    like, and no other test reads both sides at once.
+    """
+
+    BUILD = REPO_ROOT / ".github/workflows/build.yml"
+
+    def collect_pattern(self) -> str:
+        """The pattern the publish job downloads the trees with."""
+        import yaml
+
+        document = yaml.safe_load(self.BUILD.read_text(encoding="utf-8"))
+        for job in document["jobs"].values():
+            for step in job.get("steps") or []:
+                uses = str(step.get("uses", ""))
+                if not uses.startswith("actions/download-artifact"):
+                    continue
+                pattern = str((step.get("with") or {}).get("pattern", ""))
+                if "tree" in pattern:
+                    return pattern
+        self.fail("the publish job no longer downloads the build trees by pattern")
+
+    def substituted(self, recipe_artifact: str) -> str:
+        return self.collect_pattern().replace("${{ matrix.publish.recipe_artifact }}", recipe_artifact)
+
+    def test_every_variant_tree_matches_the_publish_pattern(self):
+        targets = rl.variant_targets(REPO_ROOT / "packages", rl.enumerate_targets(REPO_ROOT / "packages"))
+        self.assertTrue(targets, "the recipes should expand into per-ABI targets")
+        for target in targets:
+            uploaded = f"{target.artifact_name}-tree-deadbeef1234"
+            pattern = self.substituted(target.recipe_artifact_name)
+            self.assertTrue(
+                fnmatch.fnmatch(uploaded,  pattern),
+                f"{uploaded} would not be collected by {pattern!r} - the publish job would "
+                f"find nothing for {target.recipe_ident}",
+            )
+
+    def test_the_pattern_carries_the_abi_segment(self):
+        # The negative control: the shape that failed. Without the ABI segment nothing
+        # matches, and this test exists so the pattern cannot silently regress to it.
+        targets = rl.variant_targets(REPO_ROOT / "packages", rl.enumerate_targets(REPO_ROOT / "packages"))
+        target = targets[0]
+        uploaded = f"{target.artifact_name}-tree-deadbeef1234"
+        single_variant_pattern = f"{target.recipe_artifact_name}-tree-*"
+        self.assertFalse(fnmatch.fnmatch(uploaded,  single_variant_pattern))
+        self.assertTrue(fnmatch.fnmatch(uploaded,  self.substituted(target.recipe_artifact_name)))
+
+    def test_each_recipe_has_one_tree_per_declared_variant(self):
+        # What "collected correctly" means downstream: the trees the pattern picks up are
+        # exactly the variants .stat declares, no more and no less - which is also what
+        # assert_variants.py refuses to publish without.
+        root = REPO_ROOT / "packages"
+        for recipe in rl.enumerate_targets(root):
+            declared = set(rl.variants_of(rl.load_stat(recipe)))
+            trees = rl.variant_targets(root, [recipe])
+            self.assertEqual({t.variant for t in trees}, declared)
+            pattern = self.substituted(recipe.recipe_artifact_name)
+            collected = [
+                f"{t.artifact_name}-tree-deadbeef1234"
+                for t in trees
+                if fnmatch.fnmatch(f"{t.artifact_name}-tree-deadbeef1234", pattern)
+            ]
+            self.assertEqual(len(collected), len(declared), f"{recipe.recipe_ident}: {pattern}")
 
 
 class PublishPayloadTests(unittest.TestCase):

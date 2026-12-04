@@ -373,12 +373,18 @@ jobs:
 
       # Every variant's tree, merged into one workspace. The names carry the build key,
       # which this job cannot compute (the key includes the image id), so they are
-      # matched by prefix instead: the pattern is the recipe-level artifact name, which
-      # no variant job can collide with.
+      # matched by prefix instead: the pattern is the recipe-level artifact name plus one
+      # segment per ABI, which no other recipe can collide with.
+      #
+      # The ABI segment is not decoration. Each build job uploads
+      # "<recipe>-riscv64-<variant>-tree-<key>" (recipe_lib.Target.artifact_name), so a
+      # pattern spelled "<recipe>-tree-*" - the single-variant name this job used to
+      # collect - matches nothing and the job fails with "no build tree was uploaded"
+      # after every build job has gone green. tests/test_detect.py holds that invariant.
       - name: Collect the built trees
         uses: actions/download-artifact@v4
         with:
-          pattern: ${{ matrix.publish.recipe_artifact }}-tree-*
+          pattern: ${{ matrix.publish.recipe_artifact }}-*-tree-*
           path: .trees
           merge-multiple: true
 
