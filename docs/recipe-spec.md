@@ -703,7 +703,7 @@ python3 tests/run_action_locally.py --pkg bufferutil --ver 4.2.0 \
 | L2 (delivered) | `python3 tests/verify_published.py <pkg> <ver> [--shape …]` | the bytes a registry serves compared with upstream's: file by file, manifest field by field |
 | L2 (hardware) | `python3 tests/rehearse_physical.py --pkg <pkg> --ver <ver> --registry <url> [--token-env-file <file>]` | the hardware path end to end: publish, install from a registry, digest check, execute - everything except the silicon (§12.6) |
 | patches | `python3 scripts/check_patches.py [--network]` | `upstream/*.patch` are real diffs, declared, free of this repository's traces, and still apply |
-| registry | `python3 scripts/check_registry_holes.py --package <name> [--verify]` | versions the registry serves without a `dist.integrity` (its fingerprint for a repacked tarball), and with `--verify` the files those copies are missing. Needs network; run it against the group when an install breaks on a missing file rather than a missing package. Exit status 1 means "something to repair in the registry" |
+| registry | `python3 scripts/check_registry_holes.py --package <name> [--verify]` | versions the registry serves without a `dist.integrity` (its fingerprint for a repacked tarball), the `dist-tags` that point at one (npm takes `latest` before it sorts versions, so this decides what a range install gets), and with `--verify` the files those copies are missing. Needs network; run it against the group when an install breaks on a missing file rather than a missing package. Exit status 1 means "something to repair in the registry" |
 
 L1 and L2 need docker. L1 uses the toolchain images: `--image` (or `RISCV_IMAGE`)
 is the build image and `--test-image` (or `RISCV_TEST_IMAGE`) the test image, so a

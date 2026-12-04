@@ -130,7 +130,7 @@ class FileListTests(unittest.TestCase):
 class CheckPackageTests(unittest.TestCase):
     """The whole path for one package, with the network replaced."""
 
-    def check(self, grouped: dict, upstream: dict, verify: bool) -> tuple[list, list]:
+    def check(self, grouped: dict, upstream: dict, verify: bool) -> crh.Findings:
         def fake_metadata(base: str, package: str, timeout: int = 0) -> dict:
             return grouped if "group" in base else upstream
 
@@ -143,16 +143,51 @@ class CheckPackageTests(unittest.TestCase):
 
     def test_a_clean_package_reports_nothing(self):
         doc = metadata({"1.0.0": {"tarball": "u", "integrity": INTACT}})
-        holes, mismatches = self.check(doc, doc, verify=False)
-        self.assertEqual((holes, mismatches), ([], []))
+        findings = self.check(doc, doc, verify=False)
+        self.assertTrue(findings.empty)
 
     def test_a_hole_is_reported_without_downloading_when_verify_is_off(self):
         grouped = metadata({"1.0.0": {"tarball": "u", "size": 2408}})
         upstream = metadata({"1.0.0": {"tarball": "u", "integrity": INTACT}})
-        holes, mismatches = self.check(grouped, upstream, verify=False)
-        self.assertEqual(len(holes), 1)
-        self.assertEqual(mismatches, [])
-        self.assertTrue(holes[0].inherited_integrity)
+        findings = self.check(grouped, upstream, verify=False)
+        self.assertEqual(len(findings.holes), 1)
+        self.assertEqual(findings.mismatches, ())
+        self.assertTrue(findings.holes[0].inherited_integrity)
+
+
+class SuspectTagTests(unittest.TestCase):
+    """The dist-tag finding, which is what explains *which* version got installed.
+
+    npm-pick-manifest returns ``versions[dist-tags.latest]`` as soon as that version
+    satisfies the requested range, before any "highest version" sort. So a ``latest``
+    pointing at a repacked copy beats a higher intact version that is present in the
+    same document - measured on esbuild (latest 0.28.1 vs npmjs's 0.28.2) and yargs.
+    """
+
+    def test_a_latest_that_points_at_a_hole_is_reported(self):
+        doc = metadata({"1.0.0": {"tarball": "u", "integrity": INTACT}, "1.0.1": {"tarball": "u"}})
+        doc["dist-tags"] = {"latest": "1.0.1"}
+        tags = crh.suspect_tags(doc)
+        self.assertEqual([(tag.tag, tag.version) for tag in tags], [("latest", "1.0.1")])
+
+    def test_a_latest_that_points_at_an_intact_version_is_not_reported(self):
+        doc = metadata({"1.0.0": {"tarball": "u", "integrity": INTACT}})
+        doc["dist-tags"] = {"latest": "1.0.0"}
+        self.assertEqual(crh.suspect_tags(doc), [])
+
+    def test_other_tags_are_reported_too(self):
+        # yargs keeps latest-17 next to latest, and both pointed at 17.7.3.
+        doc = metadata({"1.0.0": {"tarball": "u"}})
+        doc["dist-tags"] = {"latest": "1.0.0", "latest-17": "1.0.0", "next": "2.0.0-alpha.0"}
+        tags = crh.suspect_tags(doc)
+        self.assertEqual({tag.tag for tag in tags}, {"latest", "latest-17"})
+
+    def test_a_package_without_dist_tags_reports_nothing(self):
+        self.assertEqual(crh.suspect_tags(metadata({"1.0.0": {"tarball": "u"}})), [])
+
+    def test_the_line_says_why_it_matters(self):
+        tag = crh.TagHole("esbuild", "latest", "0.28.1")
+        self.assertIn("range installs land here", tag.line())
 
 
 class AddressTests(unittest.TestCase):

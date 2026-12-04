@@ -80,6 +80,44 @@ class Hole:
 
 
 @dataclass(frozen=True)
+class TagHole:
+    """A dist-tag that points at a version the registry serves without an integrity.
+
+    This is the finding that *explains* an install: npm picks a version by its
+    ``dist-tags`` shortcut before it ever sorts versions (npm-pick-manifest returns
+    ``versions[distTags.latest]`` when that version satisfies the requested range), so a
+    ``latest`` that points at a repacked copy makes every range-based install land on the
+    broken tarball - even when the intact version is right there in the same document.
+    Measured 2026-12-03: the group's ``esbuild`` latest was 0.28.1 (a three-file tarball)
+    while npmjs said 0.28.2, and ``yargs`` latest was 17.7.3 (no ``build/index.cjs``)
+    while npmjs said 18.2.0.
+    """
+
+    package: str
+    tag: str
+    version: str
+
+    def as_dict(self) -> dict:
+        return {"package": self.package, "tag": self.tag, "version": self.version}
+
+    def line(self) -> str:
+        return f"{self.package} dist-tag {self.tag} -> {self.version} (no dist.integrity, so range installs land here)"
+
+
+@dataclass(frozen=True)
+class Findings:
+    """Everything found for one package."""
+
+    holes: tuple["Hole", ...] = ()
+    mismatches: tuple["Mismatch", ...] = ()
+    tags: tuple["TagHole", ...] = ()
+
+    @property
+    def empty(self) -> bool:
+        return not (self.holes or self.mismatches or self.tags)
+
+
+@dataclass(frozen=True)
 class Mismatch:
     """A suspect version whose tarball really does differ from the baseline."""
 
@@ -120,6 +158,18 @@ def versions_without_integrity(metadata: dict) -> list[tuple[str, object]]:
         if not dist.get("integrity"):
             holes.append((version, dist.get("size")))
     return holes
+
+
+def suspect_tags(metadata: dict) -> list[TagHole]:
+    """``dist-tags`` entries whose target version is served without an integrity."""
+    holes = {version for version, _ in versions_without_integrity(metadata)}
+    tags = metadata.get("dist-tags") or {}
+    name = metadata.get("name") or ""
+    found: list[TagHole] = []
+    for tag, version in tags.items():
+        if version in holes:
+            found.append(TagHole(name, tag, version))
+    return found
 
 
 def baseline_integrity(metadata: dict, version: str) -> str | None:
@@ -179,11 +229,14 @@ def check_package(
     baseline: str,
     verify: bool,
     timeout: int = DEFAULT_TIMEOUT,
-) -> tuple[list[Hole], list[Mismatch]]:
+) -> Findings:
     holes: list[Hole] = []
     mismatches: list[Mismatch] = []
+    tags: list[TagHole] = []
     grouped = fetch_metadata(registry, package, timeout=timeout)
     upstream = fetch_metadata(baseline, package, timeout=timeout)
+    for tag in suspect_tags(grouped):
+        tags.append(TagHole(package, tag.tag, tag.version))
     for version, size in versions_without_integrity(grouped):
         holes.append(Hole(package, version, size, baseline_integrity(upstream, version)))
         if not verify:
@@ -197,7 +250,7 @@ def check_package(
         missing = compare_file_lists(served, truth)
         if missing:
             mismatches.append(Mismatch(package, version, len(served), len(truth), missing))
-    return holes, mismatches
+    return Findings(tuple(holes), tuple(mismatches), tuple(tags))
 
 
 def resolved_addresses(args: argparse.Namespace, config: mo.MirrorConfig) -> tuple[str, str]:
@@ -232,18 +285,18 @@ def main(argv: list[str] | None = None) -> int:
 
     holes: list[Hole] = []
     mismatches: list[Mismatch] = []
+    tags: list[TagHole] = []
     unreachable = False
     for package in args.package:
         try:
-            package_holes, package_mismatches = check_package(
-                package, registry, baseline, verify=args.verify
-            )
+            findings = check_package(package, registry, baseline, verify=args.verify)
         except (urllib.error.URLError, OSError, json.JSONDecodeError, tarfile.TarError) as error:
             print(f"{package}: could not be inspected ({error})", file=sys.stderr)
             unreachable = True
             continue
-        holes.extend(package_holes)
-        mismatches.extend(package_mismatches)
+        holes.extend(findings.holes)
+        mismatches.extend(findings.mismatches)
+        tags.extend(findings.tags)
 
     if args.json:
         print(
@@ -253,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
                     "baseline": baseline,
                     "holes": [hole.as_dict() for hole in holes],
                     "mismatches": [mismatch.as_dict() for mismatch in mismatches],
+                    "tags": [tag.as_dict() for tag in tags],
                     "unreachable": unreachable,
                 },
                 indent=2,
@@ -263,6 +317,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"registry: {registry}")
             print(f"baseline: {baseline}")
             print(f"packages: {', '.join(args.package)}")
+        for tag in tags:
+            print(f"  [tag]     {tag.line()}")
         for hole in holes:
             print(f"  [suspect] {hole.line()}")
         for mismatch in mismatches:
@@ -270,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"checked {len(args.package)} package(s): "
             f"{len(holes)} version(s) without an integrity, "
+            f"{len(tags)} dist-tag(s) pointing at one, "
             f"{len(mismatches)} with a different file list"
             + (", and at least one package could not be read" if unreachable else "")
         )
@@ -281,7 +338,7 @@ def main(argv: list[str] | None = None) -> int:
                 "packages/*/commands/build and packages/rolldown/*/tests exist only until that is done."
             )
 
-    return 1 if (holes or mismatches or unreachable) else 0
+    return 1 if (holes or mismatches or tags or unreachable) else 0
 
 
 if __name__ == "__main__":
