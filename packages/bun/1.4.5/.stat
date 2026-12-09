@@ -14,7 +14,7 @@
 #   bun                      the wrapper whose postinstall moves that binary to bin/bun.exe
 source:
   url: https://github.com/HNO3Miracle/bun-riscv64/releases/download/v1.4.5/bun-linux-riscv64-1.4.5.tar.gz
-  sha256: "4b0a90abe3e44d69eecaaf92cd24f2f085ec00cbe1f9965e20b50b25cd72b5c9"
+  sha256: "c0c998453ffd67f2bf2ff4776f951e9e37ca94bc59a84d9feb02c6eafe581f09"
 
 toolchain: native
 variants: [glibc]
