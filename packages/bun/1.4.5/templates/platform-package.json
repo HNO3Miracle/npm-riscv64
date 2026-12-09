@@ -1,0 +1,13 @@
+{
+  "name": "{{name}}",
+  "version": "{{version}}",
+  "description": "bun for riscv64 (glibc)",
+  "os": ["{{os}}"],
+  "cpu": ["{{cpu}}"],
+  "libc": ["{{libc}}"],
+  "files": ["bin", "lib"],
+  "license": "MIT",
+  "homepage": "https://bun.com",
+  "repository": "https://github.com/oven-sh/bun",
+  "publishConfig": { "access": "public", "registry": "{{registry}}" }
+}

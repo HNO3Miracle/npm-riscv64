@@ -1,0 +1,62 @@
+# bun 1.4.5 for riscv64 (glibc).
+#
+# This is our own build, not a republish of upstream: the version is upstream 1.4.5, built from
+# the riscv64 port (JIT-less JSC), so there is no upstream riscv64 tarball to start from.
+#
+# bun cannot be built inside CI (Rust + a JavaScriptCore fork: hours and >20 GB under
+# qemu, and the port is cross-built on an amd64 host). So the source route is a
+# prebuilt archive attached to a GitHub release, pinned by sha256; commands/build only
+# lays out the two npm packages from it. This recipe is therefore not reproducible from
+# source, and a reader must trust the archive.
+#
+# Two packages, as upstream does (the wrapper is upstream's own tarball plus install.js):
+#   @oven/bun-linux-riscv64  the binary (bin/bun) and the ICU libraries it links
+#   bun                      the wrapper whose postinstall moves that binary to bin/bun.exe
+source:
+  url: https://github.com/HNO3Miracle/bun-riscv64/releases/download/v1.4.5/bun-linux-riscv64-1.4.5.tar.gz
+  sha256: "4b0a90abe3e44d69eecaaf92cd24f2f085ec00cbe1f9965e20b50b25cd72b5c9"
+
+toolchain: native
+variants: [glibc]
+artifacts:
+  path: out/bun-linux-riscv64/bin/bun
+
+npm_publish:
+  - role: binary
+    name: "@oven/bun-linux-riscv64"
+    version: 1.4.5
+    dir: out/bun-linux-riscv64
+    os: linux
+    cpu: riscv64
+    libc: glibc
+    main: bin/bun
+    manifest_shape: template
+    manifest_template: templates/platform-package.json
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  - role: main
+    name: bun
+    version: 1.4.5
+    dir: out/bun
+    os: linux
+    cpu: riscv64
+    # upstream's own bun@1.4.5 tarball, pinned by integrity, plus one file: an install.js that
+    # knows the riscv64 platform package (upstream's has no riscv64 entry and would stop with
+    # "Unsupported platform"). The manifest is upstream's with riscv64 added to "cpu" and to
+    # optionalDependencies; npm would otherwise refuse the package on riscv64.
+    base:
+      kind: upstream-tarball
+      url: https://registry.npmjs.org/bun/-/bun-1.4.5.tgz
+      integrity: sha512-SWOAncfhwiqIyaZ3uyuUD/6o8aWbG8QtU6SChlz4u6U/C89gTZafLDCmbUvyNjx+ccxLLHV+lSsWqE1OBN8bBw==
+    overlay:
+      - install.js
+    allow_overwrite: true
+    manifest_shape: template
+    manifest_template: templates/package.json
+    optional_dependencies:
+      - "@oven/bun-linux-riscv64"
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
