@@ -76,6 +76,19 @@ toolchain: native        # native | cross
 # one published package that carries both files.
 variants: [glibc]        # glibc | musl
 
+# Which riscv64 userspaces the built artifact runs on (CX9). Omitted = the same as
+# `variants`, which is what every native extension wants: a .node is linked against
+# one libc and only that libc can load it. It exists for payloads that are not linked
+# against a libc at all - a statically linked musl binary runs on a glibc userspace
+# too, so one build legitimately carries both platform labels, and the homepage's
+# `arch` list reports what a consumer can install rather than what we happen to build.
+# `covers` must include every declared variant, and anything beyond it has to be
+# proven: scripts/assert_coverage.py refuses a dynamically linked artifact, and the
+# test step runs the snippet once per covered ABI.
+#   variants: [musl]
+#   covers: [glibc, musl]
+covers: [glibc]
+
 # The built artifact(s), relative to the source root. Two shapes:
 #   path: <glob>            - one ABI (the old form, still valid)
 #   glibc: / musl: <glob>   - one glob per declared variant
@@ -182,7 +195,9 @@ Validation (the renderer refuses to build otherwise):
 | `npm_publish[].libc` is one ABI and must be declared in `variants` | a platform package is one ABI; two ABIs are two packages |
 | `overlay` paths must not carry an ABI tag | overlays are directories, and node-gyp-build tells ABIs apart by file name inside one directory |
 | `optional_dependencies` must name a platform package this recipe publishes | a wrapper pointing at a package that does not exist looks broken to a consumer |
-| `physical.variants` must be a subset of `variants` | a hardware run cannot verify an ABI the recipe does not build |
+| `covers` must be a non-empty list of `glibc`/`musl`, in fixed order, containing every declared variant | it is what the homepage reports a consumer can install, so dropping a built ABI understates the package while inventing one overstates it |
+| `covers` beyond `variants` must be backed by a static artifact (`assert_coverage.py`) | a dynamically linked binary would need a loader a covered host does not have - the claim would fail exactly where it was advertised |
+| `physical.variants` must be a subset of `covers` | a hardware run verifies an ABI the artifact can run on, which covers names; a covered-but-emulated ABI is reported as unverified rather than as a pass |
 | `physical.registry` is required and must be an http(s) URL | a hardware run installs from a registry a consumer can read, which need not be the one the recipe publishes to |
 | `physical.auth` must be `none`, `token` or `basic`, and `token`/`basic` need `physical.token_env` | the credential is read from an environment variable, never written into a recipe |
 | `physical.source` must be `registry` or `tarball` | two ways to get the bytes, nothing else |
@@ -212,6 +227,11 @@ Seven fixed names: `fetch`, `patch`, `build`, `test`, `publish`, `install`, `ver
   environment - both are set for every container run. It must **not** derive the libc
   from a path: node-gyp-build and napi-rs disagree about where that spelling lives,
   and a guess that is wrong is silent (§2 `artifacts`, D43/V9).
+* The test snippet runs once per covered ABI (§2 `covers`). The run that happens in a
+  userspace other than the one it builds for has `RISCV_TEST_LIBC` set to that ABI
+  (`glibc` or `musl`), so the snippet can say which claim it is proving; `RISCV_VARIANT`
+  still answers "what was built". Both runs run the *same* snippet, so a coverage check
+  is a real check rather than a second smoke test.
 
 ## 4. Merging `common` and `patches`
 

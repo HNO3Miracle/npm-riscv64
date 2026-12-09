@@ -202,6 +202,13 @@ def main(argv: list[str] | None = None) -> int:
     recipe_dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(recipe_src, recipe_dst)
 
+    # The coverage step (CX9) runs assert_coverage.py on the host. In CI that script is
+    # in the checkout; the sandbox holds only the build tree, so it is linked in rather
+    # than copied - a local run should exercise the same path the action uses.
+    scripts_link = workspace / "scripts"
+    if not scripts_link.exists():
+        scripts_link.symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+
     action_file = workspace / STEPS_DIR / "action.yml"
     action = yaml.safe_load(action_file.read_text(encoding="utf-8"))
     steps = action["runs"]["steps"]
