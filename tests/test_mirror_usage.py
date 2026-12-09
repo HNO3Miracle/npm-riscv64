@@ -195,7 +195,17 @@ out_of_scope:
         # flag per line and reads it with mapfile in each step.
         template = (REPO_ROOT / ".github/templates/action.template.yml").read_text(encoding="utf-8")
         self.assertIn("mapfile -t docker_args", template)
-        self.assertEqual(template.count('${docker_args[@]+"${docker_args[@]}"}'), 4)
+        # Every *recipe* run mounts the workspace ($GITHUB_WORKSPACE:/w); the probe runs
+        # that only report uname or resolve the image do not need the drill flags. So the
+        # count that has to match is the mounts, and it includes the optional coverage
+        # step (CX9) - a container run like any other, and equally reachable by a drill.
+        runs = template.count('-v "$GITHUB_WORKSPACE:/w"')
+        forwarded = template.count('${docker_args[@]+"${docker_args[@]}"}')
+        self.assertEqual(
+            forwarded,
+            runs,
+            "every container run in the template has to forward the rehearsal flags",
+        )
 
 
 if __name__ == "__main__":

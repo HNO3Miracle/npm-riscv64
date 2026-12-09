@@ -767,6 +767,16 @@ def build_variables(
     # A hardware run verifies as many ABIs as the recipe scopes it to, and the rest is
     # reported as not verified rather than counted as a pass (D43, stage 6).
     declared_variants = rl.variants_of(stat)
+    # ABIs the artifact can run on beyond the one this job builds (CX9). One static
+    # build covering two libcs is the case: the second ABI gets its own test step,
+    # because the main step's image must stay the runtime the artifact was built for.
+    covered_variants = rl.covers_of(stat)
+    extra_covered = [abi for abi in covered_variants if abi not in declared_variants]
+    if len(extra_covered) > 1:
+        raise RenderError(
+            f"{target.pkg}@{target.ver}: covers adds {extra_covered}; the template has "
+            "one coverage test step, so declare at most one ABI beyond variants for now"
+        )
     physical_variants = rl.physical_variants_of(stat)
     unverified_variants = [item for item in declared_variants if item not in physical_variants]
 
@@ -805,6 +815,16 @@ def build_variables(
             "target.physical_unverified": " ".join(unverified_variants),
             "target.physical_libc": physical_variants[0],
             "has.unverified_variants": bool(unverified_variants),
+            # Where the artifact runs, which is what the homepage's arch list reports
+            # (Q10) - and the ABI, if any, that needs the coverage test step.
+            "target.covers": " ".join(covered_variants),
+            "has.extra_covers": bool(extra_covered),
+            "extra.abi": extra_covered[0] if extra_covered else declared_variants[0],
+            "extra.image": IMAGES[("native", extra_covered[0] if extra_covered else declared_variants[0])],
+            # Repository-relative path to the scripts a step runs on the host; steps run
+            # from the workspace root, so this keeps the invocation independent of the
+            # working directory a runner happens to use.
+            "repo.scripts": "scripts",
         }
     )
 

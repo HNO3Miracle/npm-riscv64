@@ -246,6 +246,52 @@ runs:
           ${docker_args[@]+"${docker_args[@]}"} \
           "$image" bash "/w/{{steps.dir}}/steps/test.sh"
 
+{{#if has.extra_covers}}
+    # 4b/5 - test (covered ABI): one static build can run on both riscv64 libcs, and a
+    # recipe says so with `covers:` (CX9). Claiming it is not enough - the same snippet
+    # has to run in the other userspace. The bytes are checked first, on the host: only
+    # a static artifact can cross a libc boundary, and assert_coverage.py refuses to let
+    # a dynamically linked one carry the second label.
+    #
+    # This step exists only when covers names an ABI this job did not build, so a recipe
+    # that does not declare the field renders exactly as before.
+    - name: test (covered ABI: {{extra.abi}})
+      if: inputs.publish_only != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 "{{repo.scripts}}/assert_coverage.py" \
+          --pkg "{{pkg.full}}" --ver "{{pkg.version}}" \
+          --tree "{{recipe.dir}}" --root .
+        drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
+        docker_args=()
+        if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
+        image="${RISCV_TEST_IMAGE_COVERED:-{{extra.image}}}"
+        # The image has to *be* the userspace under claim: testing a glibc claim in a
+        # musl image proves nothing, and that mistake is silent.
+        cover_libc=$(docker run --rm --platform {{test.platform}} "$image" sh -c 'if [ -e /lib/ld-musl-riscv64.so.1 ] || [ -e /etc/alpine-release ]; then echo musl; else echo glibc; fi')
+        if [ "$cover_libc" != "{{extra.abi}}" ]; then
+          echo "ERROR: $image is $cover_libc, but it is here to prove the {{extra.abi}} claim." >&2
+          echo "  Set RISCV_TEST_IMAGE_COVERED to a {{extra.abi}} image, or fix covers." >&2
+          exit 1
+        fi
+        echo "coverage host: $cover_libc (artifact built for {{target.variant}})"
+        docker run --rm --platform {{test.platform}} \
+          --user "${RISCV_DOCKER_USER:-$(id -u):$(id -g)}" \
+          -e HOME=/w/.container-home -e npm_config_cache=/w/.container-home/.npm \
+          -e npm_config_registry={{mirror.npm.dependencies}} \
+          -e npm_config_userconfig={{mirror.npm.userconfig}} \
+          -e RUYI_NPM_DEPENDENCIES={{mirror.npm.dependencies}} \
+          -e RUYI_NPM_BASELINE={{mirror.npm.baseline}} \
+          -e RISCV_VARIANT={{target.variant}} -e RISCV_LIBC={{target.libc}} \
+          -e RISCV_TEST_LIBC={{extra.abi}} \
+          -e RUYI_NPM_PUBLISH={{npm.publish.registry}} \
+          -v "$GITHUB_WORKSPACE:/w" -w "/w/{{src.dir}}/{{upstream.subdir}}" \
+          -e SRC_DIR={{src.dir}} -e RECIPE_DIR="/w/{{recipe.dir}}" \
+          ${docker_args[@]+"${docker_args[@]}"} \
+          "$image" bash "/w/{{steps.dir}}/steps/test.sh"
+{{/if}}
+
     # 5/5 - publish: runs on the host, no emulation needed to move files and
     # talk to a registry.
     # Publish-only means "deliver the tree the cache holds". Without that tree there is
