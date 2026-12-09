@@ -82,6 +82,28 @@ def variants_of(stat: dict) -> list[str]:
     return [variant for variant in VARIANTS if variant in present] or [DEFAULT_VARIANT]
 
 
+def covers_of(stat: dict, variants: list[str] | None = None) -> list[str]:
+    """The ABIs a built artifact can run on: ``covers``, or ``variants`` when absent.
+
+    ``variants`` answers "how many artifacts do we build", not "where can this artifact
+    run". For a Node native extension the two coincide - a .node serves only the libc it
+    was linked against - but a statically linked payload runs on both riscv64 userspaces
+    from a single build. A recipe states that with ``covers:``, which defaults to
+    ``variants`` so every existing recipe keeps its exact behaviour (CX9).
+
+    The order is the fixed ABI order, both because the daily data comparison wants a
+    stable order and because the test loop runs glibc first.
+    """
+    declared = variants if variants is not None else variants_of(stat)
+    raw = stat.get("covers")
+    if raw is None:
+        return list(declared)
+    entries = [raw] if isinstance(raw, str) else list(raw if isinstance(raw, (list, tuple)) else [])
+    present = {str(entry).strip().lower() for entry in entries}
+    present.update(declared)
+    return [variant for variant in VARIANTS if variant in present] or list(declared)
+
+
 def artifacts_globs(stat: dict) -> dict[str, str]:
     """``{variant: glob}``, accepting both shapes of ``artifacts:``.
 
@@ -451,10 +473,13 @@ def validate_stat(target: Target, stat: dict) -> list[str]:
         problems.extend(_validate_publish_entries(target, publish))
 
     problems.extend(_validate_upstream_increments(target, stat.get("upstream_increments")))
+    # A hardware run verifies an ABI the artifact can run on, which is ``covers`` - not
+    # necessarily an ABI this recipe builds (CX9: one static build, two userspaces).
     problems.extend(
-        validate_physical(target, stat.get("physical"), variants=variants_of(stat))
+        validate_physical(target, stat.get("physical"), variants=covers_of(stat))
     )
     problems.extend(validate_variants(target, stat, problems=[]))
+    problems.extend(validate_covers(target, stat, problems=[]))
 
     return problems
 
@@ -533,7 +558,7 @@ def physical_variants_of(stat: dict, variants: list[str] | None = None) -> list[
     architecture (the recipe's own verify step does that); execution is out of scope, and
     saying so is the point of this list (D43, stage 6).
     """
-    declared = variants if variants is not None else variants_of(stat)
+    declared = variants if variants is not None else covers_of(stat)
     physical = stat.get("physical")
     if not isinstance(physical, dict):
         return list(declared)
@@ -560,6 +585,58 @@ def _names_abi(path: str, variant: str) -> bool:
     return any(
         re.search(rf"(?:^|[._/-]){tag}(?:[._/-]|$)", text) is not None for tag in tags
     )
+
+
+def validate_covers(target: Target, stat: dict, problems: list[str]) -> list[str]:
+    """Rules for the optional ``covers:`` field (CX9).
+
+    ``covers`` widens the platform labels a version carries beyond what it builds, so the
+    two ways to get it wrong are a malformed list and an ABI the recipe does not build at
+    all: a version that builds only musl but claims glibc coverage while shipping a
+    dynamically linked binary would put a wrong label on the homepage. That last case
+    cannot be decided from YAML - it needs the artifact - so it is enforced by
+    ``scripts/assert_coverage.py`` in the test step and again at publish time.
+    """
+    raw = stat.get("covers")
+    if raw is not None:
+        if isinstance(raw, str):
+            problems.append("covers must be a list, not a string (write ['glibc', 'musl'])")
+        elif not isinstance(raw, (list, tuple)):
+            problems.append("covers must be a list of ABI names")
+        else:
+            values = [str(entry).strip().lower() for entry in raw]
+            if not values:
+                problems.append("covers must not be empty (omit the field to cover variants)")
+            unknown = [value for value in values if value not in VARIANTS]
+            if unknown:
+                problems.append(
+                    f"covers {unknown} are not supported; use values from {VARIANTS}"
+                )
+            repeated = [value for value in set(values) if values.count(value) > 1]
+            if repeated:
+                problems.append(f"covers repeats {sorted(repeated)}")
+            ordered = [value for value in VARIANTS if value in values]
+            if values != ordered:
+                problems.append(
+                    f"covers {values} is not in the fixed order {list(VARIANTS)}"
+                )
+
+    declared = variants_of(stat)
+    # Compare against what the field *says*, not against covers_of's silent union: the
+    # union keeps the model usable for render, while the declaration itself has to name
+    # every built ABI or the coverage claim understates what ships.
+    if isinstance(raw, (list, tuple)):
+        said = {str(entry).strip().lower() for entry in raw}
+        covered = [variant for variant in VARIANTS if variant in said]
+    else:
+        covered = list(declared)
+    missing = [variant for variant in declared if variant not in covered]
+    if missing:
+        problems.append(
+            f"covers {covered} drops {missing} which variants builds: a recipe covers at "
+            "least every ABI it builds"
+        )
+    return problems
 
 
 def validate_variants(target: Target, stat: dict, problems: list[str]) -> list[str]:

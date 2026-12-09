@@ -147,6 +147,18 @@ def riscv64_arches(stat: dict) -> list[str] | None:
     publish = [e for e in (stat.get("npm_publish") or []) if isinstance(e, dict)]
     libcs: set[str] = set()
 
+    # ``covers`` first: it is the ABI list a *consumer* cares about ("install it here"),
+    # and it defaults to ``variants`` so nothing changes for recipes that do not declare
+    # it. One static build can cover two libcs, and then the homepage should say so
+    # (CX9) - the alternative labels a package as installable nowhere but musl while it
+    # demonstrably runs on glibc too.
+    covered = stat.get("covers")
+    if isinstance(covered, (list, tuple)) and covered:
+        libcs.update(str(v).strip().lower() for v in covered if str(v).strip())
+        known = [f"riscv64_{libc}" for libc in LIBC_VALUES if libc in libcs]
+        unknown = [f"riscv64_{libc}" for libc in sorted(libcs) if libc not in LIBC_VALUES]
+        return known + unknown
+
     declared = stat.get("variants")
     if isinstance(declared, (list, tuple)) and declared:
         libcs.update(str(v).strip().lower() for v in declared if str(v).strip())

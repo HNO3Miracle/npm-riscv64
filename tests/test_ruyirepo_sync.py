@@ -133,6 +133,18 @@ def main_entry(stat: dict) -> dict:
 class ArchDetectionTests(unittest.TestCase):
     """``arch`` is a list now: one version can ship more than one ABI (D43/A17)."""
 
+    def test_covers_answers_where_the_package_runs(self):
+        # codex: one static musl build, but the homepage should still say glibc works,
+        # because that is what a consumer asks the field (CX9/Q10).
+        stat = {"variants": ["musl"], "covers": ["glibc", "musl"]}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc", "riscv64_musl"])
+
+    def test_covers_is_absent_for_every_recipe_that_does_not_declare_it(self):
+        # The daily data comparison would open a pull request for any difference, so a
+        # recipe without the field must keep producing exactly what variants produced.
+        stat = {"variants": ["glibc", "musl"]}
+        self.assertEqual(sync.riscv64_arches(stat), ["riscv64_glibc", "riscv64_musl"])
+
     def test_a_platform_target_decides_the_abi(self):
         stat = {
             "npm_publish": [
