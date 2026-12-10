@@ -262,11 +262,21 @@ runs:
         set -euo pipefail
         python3 "{{repo.scripts}}/assert_coverage.py" \
           --pkg "{{pkg.full}}" --ver "{{pkg.version}}" \
-          --tree "{{recipe.dir}}" --root .
+          --tree "{{src.dir}}" --root .
         drill_file="$GITHUB_WORKSPACE/.container-home/docker-args"
         docker_args=()
         if [ -f "$drill_file" ]; then mapfile -t docker_args < "$drill_file"; fi
-        image="${RISCV_TEST_IMAGE_COVERED:-{{extra.image}}}"
+        # The image for the other userspace: same repository, one tag over, derived from
+        # the runtime image this job was already handed (CI exports RISCV_TEST_IMAGE per
+        # ABI). A pinned digest cannot be retagged and is taken as given.
+        image="${RISCV_TEST_IMAGE_COVERED:-}"
+        if [ -z "$image" ] && [ -n "${RISCV_TEST_IMAGE:-}" ]; then
+          case "$RISCV_TEST_IMAGE" in
+            *@sha256:*) image="$RISCV_TEST_IMAGE" ;;
+            *) image="${RISCV_TEST_IMAGE%:*}:{{extra.image_tag}}" ;;
+          esac
+        fi
+        image="${image:-{{extra.image}}}"
         # The image has to *be* the userspace under claim: testing a glibc claim in a
         # musl image proves nothing, and that mistake is silent.
         cover_libc=$(docker run --rm --platform {{test.platform}} "$image" sh -c 'if [ -e /lib/ld-musl-riscv64.so.1 ] || [ -e /etc/alpine-release ]; then echo musl; else echo glibc; fi')

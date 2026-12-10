@@ -65,4 +65,12 @@ test -f "$SRC_DIR/out/wrapper/package.json" || {
   exit 1
 }
 
-echo "[fetch] rust sources at $SRC_DIR, js wrapper at $SRC_DIR/out/wrapper"
+# The wrapper is not upstream's source tree - it is a second, fetched artifact that lives
+# inside it. Staging it in the clone's index is what lets the patch step apply the
+# launcher patch with `git apply --3way`: that mode needs the pre-image in the object
+# database, and an untracked file has none ("does not exist in index").
+# -f because upstream's .gitignore ignores `out/`: the path is deliberately ours, not
+# upstream's build directory, and it still has to reach the index for the patch step.
+git -C "$SRC_DIR" add -f out/wrapper
+
+echo "[fetch] rust sources at $SRC_DIR, js wrapper at $SRC_DIR/out/wrapper (staged for patching)"

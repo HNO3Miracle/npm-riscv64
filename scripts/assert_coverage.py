@@ -86,6 +86,15 @@ def elf_is_static(path: Path) -> str | None:
     return None
 
 
+def _is_elf(path: Path) -> bool:
+    """Whether the file starts with the ELF magic (a cheap read, no headers involved)."""
+    try:
+        with path.open("rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
 def matches(tree: Path, pattern: str) -> list[Path]:
     root = str(tree)
     return sorted(
@@ -110,6 +119,7 @@ def check(packages: Path, pkg: str, ver: str, tree: Path) -> list[str]:
         return []
 
     problems: list[str] = []
+    payloads: list[str] = []
     for variant in declared:
         pattern = rl.artifact_glob(stat, variant)
         if not pattern:
@@ -121,7 +131,15 @@ def check(packages: Path, pkg: str, ver: str, tree: Path) -> list[str]:
                 f"the {extra} coverage claim, so the claim cannot ship"
             )
             continue
+        checked = 0
         for path in found:
+            # The artifact set is a *package*, not a list of binaries: it legitimately
+            # carries metadata (codex-package.json) and, in later phases, data files.
+            # Only ELF files make a claim about a loader, so only ELF files are judged -
+            # but at least one must be there, or there is nothing to prove.
+            if not _is_elf(path):
+                continue
+            checked += 1
             reason = elf_is_static(path)
             if reason is not None:
                 problems.append(
@@ -129,9 +147,16 @@ def check(packages: Path, pkg: str, ver: str, tree: Path) -> list[str]:
                     f"covers {covered} would claim it runs on {extra} as well, "
                     f"but only {declared} has that loader"
                 )
+        if checked and not problems:
+            payloads.append(f"{checked} ELF file(s) in {variant}")
     if not problems:
+        if not payloads:
+            return [
+                f"{pkg}@{ver}: no ELF file in the artifact set - there is nothing to base "
+                f"the {extra} coverage claim on"
+            ]
         print(
-            f"  {pkg}@{ver}: {len(declared)} artifact set(s) verified static, "
+            f"  {pkg}@{ver}: {', '.join(payloads)} verified static, "
             f"{extra} coverage holds"
         )
     return problems

@@ -141,6 +141,16 @@ RUN set -eux; \
         exit 1; \
       fi; \
       rm -f /tmp/probe /tmp/probe.c; \
+      # -fuse-ld=lld needs a linker *named* ld.lld where collect2 looks for it, and \
+      # collect2 looks inside the toolchain's own prefix, not at $PATH: with apt lld \
+      # installed and /usr/bin/ld.lld in PATH, musl-gcc still fails with \
+      # "collect2: fatal error: cannot find 'ld'". These two names are what make it work. \
+      for d in /opt/riscv64-linux-musl-cross/bin /opt/riscv64-linux-musl-cross/riscv64-linux-musl/bin; do \
+        ln -sf /usr/bin/ld.lld "$d/ld.lld"; \
+        ln -sf /usr/bin/ld.lld "$d/riscv64-linux-musl-ld.lld"; \
+      done; \
+      /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc --version >/dev/null \
+        && echo "musl cross toolchain: lld reachable as ld.lld"; \
     else \
       echo "musl cross toolchain not requested (MUSL_CROSS=$MUSL_CROSS)"; \
     fi

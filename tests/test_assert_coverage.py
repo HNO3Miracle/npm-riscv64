@@ -121,6 +121,25 @@ class CoverageGateTests(unittest.TestCase):
         self.assertIn("not static", problems[0])
         self.assertIn("glibc", problems[0])
 
+    def test_metadata_files_in_the_artifact_set_are_not_judged(self):
+        # A published payload is a package, not a pile of binaries: codex ships a
+        # codex-package.json next to its binaries. Only ELF files claim a loader.
+        (self.tree / "out" / "vendor" / "codex.bin").write_bytes(elf_bytes())
+        (self.tree / "out" / "vendor" / "codex-package.json").write_text("{}\n")
+        self.assertEqual(ac.check(self.root / "packages", "demo", "1.0.0", self.tree), [])
+
+    def test_an_artifact_set_without_any_elf_cannot_prove_the_claim(self):
+        # The other half of the rule above: skipping metadata must not turn the gate into
+        # a no-op when the package really ships nothing but metadata.
+        (self.tree / "out" / "vendor" / "codex-package.json").write_text("{}\n")
+        # A glob wide enough to match the metadata file is what makes this reachable: with
+        # a *.bin glob the failure would be "nothing matches", a different (also correct)
+        # answer to a different question.
+        (self.tree / ".stat").write_text(STAT.replace("out/vendor/*.bin", "out/vendor/**"))
+        problems = ac.check(self.root / "packages", "demo", "1.0.0", self.tree)
+        self.assertTrue(problems)
+        self.assertIn("no ELF file", problems[0])
+
     def test_a_tree_without_the_artifact_cannot_prove_the_claim(self):
         problems = ac.check(self.root / "packages", "demo", "1.0.0", self.tree)
         self.assertTrue(problems)

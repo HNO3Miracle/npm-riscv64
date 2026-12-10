@@ -25,10 +25,11 @@ set -euo pipefail
 
 TARGET="riscv64gc-unknown-linux-musl"
 TARGET_ENV="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
-VENDOR="out/platform-riscv64/vendor/$TARGET"
+ROOT="$PWD"
+CRATE_DIR="$ROOT/codex-rs"
+VENDOR="$ROOT/out/platform-riscv64/vendor/$TARGET"
 DEPS="${CODEX_DEPS_DIR:-${HOME:-/tmp}/codex-deps}"
 JOBS="${JOBS:-$(nproc)}"
-ROOT="$PWD"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -65,40 +66,48 @@ if [ ! -f "$DEPS/prefix-libcap/lib/pkgconfig/libcap.pc" ]; then
     https://mirrors.edge.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.75.tar.xz
   echo "de4e7e064c9ba451d5234dd46e897d7c71c96a9ebf9a0c445bc04f4742d83632  libcap.tar.xz" \
     | sha256sum -c - >/dev/null
-  tar xzf libcap.tar.xz
-  # BUILD_CC has to point at the host compiler: the library's own build runs a small
-  # helper (_makenames) to generate cap_names.h, and a riscv64 helper cannot run here.
-  # Without it the build produces an empty header and fails with "__CAP_BITS undeclared".
+  tar xJf libcap.tar.xz
+  LP="$DEPS/prefix-libcap"
+  mkdir -p "$LP/lib" "$LP/include/sys" "$LP/include/linux" "$LP/lib/pkgconfig"
+  # BUILD_CC has to point at the host compiler: libcap's build runs a small helper
+  # (_makenames) to generate cap_names.h, and a riscv64 helper cannot run here. Without
+  # it the header comes out empty and the build fails with "__CAP_BITS undeclared".
+  # The stale outputs go first, or the previous (wrong) ones are reused.
+  rm -f libcap-2.75/libcap/cap_names.h libcap-2.75/libcap/_makenames
   make -C libcap-2.75/libcap -j"$JOBS" \
     BUILD_CC=gcc \
     CC=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc \
     AR=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-ar \
     RANLIB=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-ranlib \
     libcap.a >/dev/null
-  mkdir -p "$DEPS/prefix-libcap/lib" "$DEPS/prefix-libcap/include/sys" "$DEPS/prefix-libcap/lib/pkgconfig"
-  cp libcap-2.75/libcap/libcap.a "$DEPS/prefix-libcap/lib/"
-  cp libcap-2.75/libcap/include/uapi/linux/capability.h "$DEPS/prefix-libcap/include/"
-  for header in libcap.h capability.h; do
-    [ -f "libcap-2.75/libcap/include/sys/$header" ] &&
-      cp "libcap-2.75/libcap/include/sys/$header" "$DEPS/prefix-libcap/include/sys/"
-  done
-  cat > "$DEPS/prefix-libcap/lib/pkgconfig/libcap.pc" <<PC
-prefix=$DEPS/prefix-libcap
+  cp libcap-2.75/libcap/libcap.a "$LP/lib/libcap.a"
+  cp libcap-2.75/libcap/include/uapi/linux/capability.h "$LP/include/linux/capability.h"
+  cp libcap-2.75/libcap/include/sys/capability.h "$LP/include/sys/capability.h"
+  # A pkg-config file written by hand: libcap's own install target would look for a
+  # host installation, and all bwrap's build script needs are -L/-I/-lcap.
+  cat > "$LP/lib/pkgconfig/libcap.pc" <<PC
+prefix=$LP
+exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
+
 Name: libcap
-Description: POSIX capabilities library
+Description: Linux capabilities
 Version: 2.75
 Libs: -L\${libdir} -lcap
 Cflags: -I\${includedir}
 PC
   cd "$ROOT"
+  test -f "$LP/lib/libcap.a" || {
+    echo "ERROR: libcap did not produce libcap.a for the musl target" >&2
+    exit 1
+  }
 fi
 
 # --- 2. stub out v8 -------------------------------------------------------------
 # Only code-mode-host/code-mode-runtime use v8, and this payload does not ship them,
 # but cargo still resolves the whole workspace graph before it knows that.
-STUB_DIR="codex-rs/v8-stub"
+STUB_DIR="$CRATE_DIR/v8-stub"
 mkdir -p "$STUB_DIR/src"
 cat > "$STUB_DIR/Cargo.toml" <<'TOML'
 [package]
@@ -116,15 +125,18 @@ cat > "$STUB_DIR/src/lib.rs" <<'RS'
 //! chromium submodules) for a binary this recipe does not build. Nothing links against
 //! it; a workspace member that did would fail loudly here rather than silently.
 RS
-if ! grep -q 'openai-oss-forks/rusty_v8' codex-rs/Cargo.toml; then
+# The guard is the *patch* section, not the dependency's URL: the workspace legitimately
+# mentions rusty_v8 as a git dependency, and matching that would skip the patch entirely
+# (measured: a clean CARGO_HOME then clones the crate and its chromium submodules).
+if ! grep -q 'patch."https://github.com/openai-oss-forks/rusty_v8.git"' "$CRATE_DIR/Cargo.toml"; then
   {
     echo ''
     echo '# Added by the riscv64 recipe: v8 is needed only by crates this payload does not'
     echo '# build, and cloning rusty_v8 + chromium submodules for the whole workspace is'
     echo '# gigabytes of download for nothing (see commands/build).'
-    echo '[patch."https://github.com/openai-oss-forks/rusty_v8"]'
+    echo '[patch."https://github.com/openai-oss-forks/rusty_v8.git"]'
     echo 'v8 = { path = "v8-stub" }'
-  } >> codex-rs/Cargo.toml
+  } >> "$CRATE_DIR/Cargo.toml"
 fi
 
 # --- 3./4. linker and codegen ----------------------------------------------------
@@ -149,13 +161,33 @@ export "${TARGET_ENV}_OPENSSL_DIR=$DEPS/prefix-openssl"
 export "${TARGET_ENV}_OPENSSL_NO_VENDOR=1"
 export "${TARGET_ENV}_OPENSSL_STATIC=1"
 export STABLE_GIT_COMMIT="2d42293d1d32079068f1e4ed8aa70fdbf146ec01"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CRATE_DIR/target}"
+# libgit2's TLS stack failed here ("SSL error: unknown error; class=Ssl (16)") while
+# cloning one of the workspace's git dependencies; the git binary has its own TLS stack
+# and a retry policy. This changes no source and no output - only who performs the fetch.
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+export CARGO_NET_RETRY=5
 
 mkdir -p "$VENDOR/bin" "$VENDOR/codex-path" "$VENDOR/codex-resources"
+# cargo resolves the workspace upward from the current directory: everything below runs
+# from codex-rs, where the workspace Cargo.toml lives.
+cd "$CRATE_DIR"
+
+# The repo pins its own compiler (rust-toolchain.toml at the checkout root), so rustup
+# picks whatever version that release asked for - and a freshly auto-installed toolchain
+# has no riscv64 target ("can't find crate for `core`"). Installing it here keeps the
+# build on the compiler upstream pinning rather than on the image's default.
+if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
+  echo "[build] adding the $TARGET target to $(rustup show active-toolchain 2>/dev/null || echo "the active toolchain")"
+  rustup target add "$TARGET"
+fi
+echo "[build] $(rustc -V) / $(cargo -V)"
 
 # --- 5a. bwrap (its digest is compiled into codex) -------------------------------
 echo "[build] bwrap"
-cargo build --release --target "$TARGET" -p bwrap --bin bwrap
+# The package is `codex-bwrap`; the binary it produces is `bwrap` (measured: `-p bwrap`
+# matches nothing and cargo suggests `borsh`).
+cargo build --release --target "$TARGET" -p codex-bwrap --bin bwrap
 cp "target/$TARGET/release/bwrap" "$VENDOR/codex-resources/bwrap"
 chmod 0755 "$VENDOR/codex-resources/bwrap"
 /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-strip \
@@ -174,8 +206,14 @@ chmod 0755 "$VENDOR/bin/codex"
 # codex looks for `rg` on its own PATH (codex-path), never on the host's: a host rg
 # may not exist, and a stale one changes behaviour silently.
 echo "[build] ripgrep 16.0.0 (static, for the same target)"
-cargo install ripgrep --version 16.0.0 --locked --target "$TARGET" \
-  --root "$WORK/rgroot" --no-default-features --features 'simd'
+# -lgcc is for ripgrep only: its default allocator is jemalloc, whose C sources reference
+# __ffsdi2, a symbol glibc provides and musl does not - and rustc links with
+# -nodefaultlibs, so libgcc is never searched. Without this the link fails with
+# "undefined symbol: __ffsdi2 referenced by psset.c"; with it, libgcc.a (not libgcc_s,
+# because the link is static by then) supplies the symbol and the binary stays static.
+RG_RUSTFLAGS="$RUSTFLAGS -C link-arg=-lgcc"
+RUSTFLAGS="$RG_RUSTFLAGS" cargo install ripgrep --version 16.0.0 --locked --target "$TARGET" \
+  --root "$WORK/rgroot"
 cp "$WORK/rgroot/bin/rg" "$VENDOR/codex-path/rg"
 chmod 0755 "$VENDOR/codex-path/rg"
 
@@ -191,7 +229,7 @@ cat > "$VENDOR/codex-package.json" <<JSON
   "pathDir": "codex-path"
 }
 JSON
-cp "$VENDOR/codex-package.json" "out/platform-riscv64/codex-package.json"
+cp "$VENDOR/codex-package.json" "$ROOT/out/platform-riscv64/codex-package.json"
 
 # --- 7. assertions --------------------------------------------------------------
 file "$VENDOR/bin/codex" | grep -q "UCB RISC-V" || {
@@ -220,9 +258,14 @@ for tool in codex-path/rg codex-resources/bwrap; do
     echo "ERROR: $tool has a PT_INTERP; the payload would depend on the host loader" >&2
     exit 1
   fi
+  if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -d "$VENDOR/$tool" 2>/dev/null \
+      | grep -q "NEEDED"; then
+    echo "ERROR: $tool names a shared library" >&2
+    exit 1
+  fi
 done
 for tool in bin/codex codex-path/rg codex-resources/bwrap; do
   size=$(stat -c%s "$VENDOR/$tool")
   echo "[build] $tool: $size bytes"
 done
-echo "[build] payload assembled at out/platform-riscv64"
+echo "[build] payload assembled at $ROOT/out/platform-riscv64"

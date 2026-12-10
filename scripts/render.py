@@ -845,6 +845,12 @@ def build_variables(
             "has.extra_covers": bool(extra_covered),
             "extra.abi": extra_covered[0] if extra_covered else declared_variants[0],
             "extra.image": IMAGES[("native", extra_covered[0] if extra_covered else declared_variants[0])],
+            # The image *tag* alone: CI resolves images by repository + tag, and the other
+            # userspace is the same repository one tag over, so a step can derive it from
+            # the image it was already given instead of hardcoding a registry name.
+            "extra.image_tag": extra_covered[0]
+            if extra_covered and extra_covered[0] == "musl"
+            else "riscv64",
             # Repository-relative path to the scripts a step runs on the host; steps run
             # from the workspace root, so this keeps the invocation independent of the
             # working directory a runner happens to use.
