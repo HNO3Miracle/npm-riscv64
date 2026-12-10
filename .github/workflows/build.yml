@@ -214,6 +214,18 @@ jobs:
             echo "  private, link the package to this repository and select the inherited"
             echo "  permissions, or add a token with read:packages as the GHCR_TOKEN secret"
             echo "  (a fork's GITHUB_TOKEN cannot read packages in the owner's namespace)"
+            # A pull request from a fork runs the *fork's* workflow file with the base
+            # repository's read-only token and with no secrets at all - GitHub refuses to
+            # hand secrets to fork workflows, because a fork could print them. So no
+            # secret can be configured that makes this run pull a private image, and the
+            # diagnosis has to be stated instead of searched for.
+            if [ "${{ github.event_name }}" = "pull_request" ] && \
+               [ "${{ github.event.pull_request.head.repo.fork }}" = "true" ]; then
+              echo "  NOTE: this is a pull request from a fork. Secrets are never passed"
+              echo "  to fork workflows, so GHCR_TOKEN cannot work here however it is set:"
+              echo "  make the toolchain packages public, or have the contributor run CI in"
+              echo "  their own fork with their own credential."
+            fi
             exit 0
           fi
           # GHCR authorizes the credential, not the name - the username is not checked
