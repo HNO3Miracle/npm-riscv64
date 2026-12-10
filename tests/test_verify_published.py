@@ -45,6 +45,28 @@ class WrapperShapeTests(unittest.TestCase):
         self.assertEqual((added, removed), ([], []))
         self.assertEqual(problems, [])
 
+    def test_pack_time_scripts_may_be_dropped(self):
+        # npm < 11 runs prepare/prepack/postpack on pack and publish of a directory even
+        # with --ignore-scripts, so a recipe removes them (lightningcss, @swc/core).
+        scripts = {"prepare": "patch-package", "prepack": "tsc", "postinstall": "node p.js"}
+        base = {"package.json": manifest(name="demo", version="1.0.0", scripts=scripts)}
+        ours = {"package.json": manifest(
+            name="demo", version="1.0.0", scripts={"postinstall": "node p.js"},
+            optionalDependencies={"demo-linux-riscv64": "1.0.0"},
+        )}
+        _, _, problems = vp.compare(ours, base, "wrapper", ["demo-linux-riscv64"])
+        self.assertEqual(problems, [])
+
+    def test_any_other_script_still_has_to_survive(self):
+        base = {"package.json": manifest(
+            name="demo", version="1.0.0", scripts={"prepare": "x", "postinstall": "node p.js"})}
+        ours = {"package.json": manifest(
+            name="demo", version="1.0.0", scripts={},
+            optionalDependencies={"demo-linux-riscv64": "1.0.0"},
+        )}
+        _, _, problems = vp.compare(ours, base, "wrapper", ["demo-linux-riscv64"])
+        self.assertIn("upstream field 'scripts' did not survive", problems)
+
     def test_a_patched_launcher_has_to_be_declared(self):
         base = {
             "package.json": manifest(name="demo", version="1.0.0"),

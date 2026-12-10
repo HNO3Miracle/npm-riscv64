@@ -1,0 +1,94 @@
+#!/bin/bash
+# Builds the native binding for riscv64 and stages it as its own platform package.
+# Runs in the cross image (amd64 + riscv64 cross toolchain), like rolldown: the
+# workspace cross-builds in minutes and would take hours under qemu.
+#
+# The binding goes into out/binding-<libc>/, not into the wrapper: upstream ships the
+# binary as lightningcss-<platform>-<arch>-<abi>, and node/index.js finds it there by
+# package name.
+set -euo pipefail
+
+# napi-rs spells the C library "gnu" (glibc) or "musl" in both the package name and
+# the binary name, and upstream's loader looks the package up by that spelling.
+libc="${RISCV_LIBC:-glibc}"
+case "$libc" in
+  glibc) abi="gnu" ;;
+  musl) abi="musl" ;;
+  *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;
+esac
+
+TARGET="${RISCV_TARGET:-riscv64gc-unknown-linux-$abi}"
+BINDING_NAME="lightningcss.linux-riscv64-$abi.node"
+# One directory per ABI: the publish job merges every variant's tree into one
+# workspace, and a publish packs its directory wholesale.
+BINDING_DIR="out/binding-$libc"
+WRAPPER="out/lightningcss"
+
+test -f "$WRAPPER/node/index.js" || {
+  echo "ERROR: the wrapper is missing ($WRAPPER/node/index.js); the fetch step places it there" >&2
+  exit 1
+}
+
+# rust-toolchain.toml pins the compiler upstream releases with; the image's default
+# toolchain is newer. Installing the pinned one with the riscv64 target up front keeps
+# rustup from installing it on first use without that target. RUSTUP_TOOLCHAIN then
+# skips the file's rustfmt/clippy components, which a build does not need.
+toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+[ -n "$toolchain" ] || { echo "ERROR: no channel in rust-toolchain.toml" >&2; exit 1; }
+rustup toolchain install "$toolchain" --profile minimal --target "$TARGET" --no-self-update
+export RUSTUP_TOOLCHAIN="$toolchain"
+
+# A cdylib must not be static. .cargo/config.toml already gives every gnu target
+# -Wl,-z,nodelete; for musl it has entries for aarch64 only, which this repeats for
+# riscv64 (target-feature=-crt-static, as upstream builds aarch64 musl).
+if [ "$abi" = "musl" ]; then
+  export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=-crt-static"
+fi
+
+echo "[build] cargo +$toolchain build --release -p lightningcss_node --target $TARGET"
+cargo build --release -p lightningcss_node --target "$TARGET"
+
+mkdir -p "$BINDING_DIR"
+install -m 0644 "target/$TARGET/release/liblightningcss_node.so" "$BINDING_DIR/$BINDING_NAME"
+# Upstream strips its release bindings (release.yml, "Strip debug symbols").
+riscv64-linux-"$abi"-strip "$BINDING_DIR/$BINDING_NAME"
+# npm packs LICENSE whatever "files" says, and upstream's platform tarballs carry it.
+install -m 0644 LICENSE "$BINDING_DIR/LICENSE"
+
+if ! file -b "$BINDING_DIR/$BINDING_NAME" | grep -q "RISC-V"; then
+  echo "ERROR: $BINDING_DIR/$BINDING_NAME is not a RISC-V object:" >&2
+  file "$BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+
+# The C library the binary links has to be the one its name promises. Exact match:
+# glibc's is "libc.so.6", musl's is "libc.so", and a prefix match accepts both.
+links="$(riscv64-linux-"$abi"-objdump -p "$BINDING_DIR/$BINDING_NAME" 2>/dev/null \
+  | sed -n 's/^ *NEEDED *//p' || true)"
+if [ -z "$links" ]; then
+  echo "ERROR: cannot read the dynamic section of $BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+printf '%s\n' "$links"
+if printf '%s\n' "$links" | grep -qx "libc.so.6"; then
+  actual="glibc"
+elif printf '%s\n' "$links" | grep -qx "libc.so"; then
+  actual="musl"
+else
+  echo "ERROR: $BINDING_NAME links against no C library we recognise (${abi} expected):" >&2
+  printf '%s\n' "$links" >&2
+  exit 1
+fi
+if [ "$actual" != "$libc" ]; then
+  echo "ERROR: $BINDING_NAME is linked against $actual, but this job builds $libc" >&2
+  exit 1
+fi
+
+# The directory becomes a package: the binding and LICENSE, nothing else.
+entries="$(find "$BINDING_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')"
+if [ "$entries" != "LICENSE $BINDING_NAME " ]; then
+  echo "ERROR: $BINDING_DIR holds [$entries]; only LICENSE and $BINDING_NAME belong there" >&2
+  exit 1
+fi
+
+echo "[build] binding: $BINDING_DIR/$BINDING_NAME ($(du -h "$BINDING_DIR/$BINDING_NAME" | cut -f1))"

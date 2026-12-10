@@ -1,0 +1,151 @@
+#!/bin/bash
+# Runs on riscv64 (the test image), unlike the build step which runs on amd64: the
+# point is that the cross-built binding loads and transforms CSS on the target CPU, in
+# the layout a consumer installs.
+#
+# Before upstream's tests run, this step checks what only this side can check:
+#
+#   1. the artifact is a RISC-V object;
+#   2. the wrapper carries no .node file - the binary ships as its own package;
+#   3. the platform package packs exactly manifest + README + LICENSE + binary, the
+#      shape of upstream's own platform tarballs, and a consumer install resolves the
+#      binding through lightningcss-linux-riscv64-<gnu|musl> (the loader's first
+#      choice) rather than through the ../lightningcss.*.node fallback.
+#
+# The suite is upstream's own: every node/test/*.mjs, run with uvu the way
+# `yarn test` does, but importing the *installed* wrapper. The files are copied next
+# to the installed node/index.mjs, so their `import('../index.mjs')` is the consumer's
+# entry point and not the source tree's. They read tests/testdata relative to the
+# working directory, which is the source root here.
+set -euo pipefail
+
+case "${RISCV_LIBC:-glibc}" in
+  glibc) ABI=gnu ;;
+  musl) ABI=musl ;;
+  *) echo "ERROR: RISCV_LIBC=${RISCV_LIBC} is not a known ABI" >&2; exit 1 ;;
+esac
+libc="${RISCV_LIBC:-glibc}"
+
+WRAPPER="out/lightningcss"
+BINDING_DIR="out/binding-$libc"
+BINDING_NAME="lightningcss.linux-riscv64-$ABI.node"
+BINDING_PKG="lightningcss-linux-riscv64-$ABI"
+ARTIFACT="$BINDING_DIR/$BINDING_NAME"
+# uvu as upstream's package.json pins it (devDependencies "uvu": "^0.5.6").
+UVU="uvu@0.5.6"
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+recipe_dir="${RECIPE_DIR:-}"
+[ -n "$recipe_dir" ] || fail "RECIPE_DIR is not set; this step reads the manifest template from the recipe"
+expected_version="$(basename "$recipe_dir")"
+# The packed manifest has to be the one the publish step writes, registry included.
+publish_registry="${RUYI_NPM_PUBLISH:-}"
+[ -n "$publish_registry" ] || fail "RUYI_NPM_PUBLISH is not set; the packed manifest has to name the publish registry"
+
+echo "== riscv64 binding"
+[ -f "$ARTIFACT" ] || fail "missing $ARTIFACT (the build step places it there)"
+if ! file -b "$ARTIFACT" | grep -q "RISC-V"; then
+  file "$ARTIFACT" >&2
+  fail "$ARTIFACT is not a RISC-V object"
+fi
+echo "[test] artifact: $(file -b "$ARTIFACT" | cut -d, -f1-3)"
+
+echo "== the wrapper stays upstream's"
+if find "$WRAPPER" -name '*.node' -print -quit | grep -q .; then
+  fail "$WRAPPER carries a .node file; the binding ships as its own package"
+fi
+version="$(node -p 'require("./out/lightningcss/package.json").version')"
+[ "$version" = "$expected_version" ] || fail "the wrapper is $version, the recipe publishes $expected_version"
+echo "[test] lightningcss@$version, no .node file under $WRAPPER"
+
+echo "== the platform package, packed the way the publish step packs it"
+work="$PWD/.riscv64-tests"
+rm -rf "$work"
+mkdir -p "$work/app" "$work/binding"
+cp "$ARTIFACT" "$BINDING_DIR/LICENSE" "$work/binding/"
+
+render() {
+  sed -e "s|{{name}}|$BINDING_PKG|g" \
+      -e "s|{{version}}|$version|g" \
+      -e "s|{{registry}}|$publish_registry|g" \
+      -e "s|{{os}}|linux|g" \
+      -e "s|{{cpu}}|riscv64|g" \
+      -e "s|{{libc}}|$libc|g" \
+      -e "s|{{main}}|$BINDING_NAME|g" \
+      "$1"
+}
+render "$recipe_dir/templates/package.json" > "$work/binding/package.json"
+render "$recipe_dir/templates/README.md" > "$work/binding/README.md"
+
+(cd "$work/binding" && npm pack --dry-run --json --ignore-scripts > "$work/binding.json")
+node - "$work/binding.json" "$BINDING_NAME" <<'JS'
+const fs = require("node:fs");
+const [, , reportPath, binary] = process.argv;
+const report = JSON.parse(fs.readFileSync(reportPath, "utf8"))[0];
+const files = (report.files || []).map((f) => f.path).sort();
+const expected = [binary, "LICENSE", "README.md", "package.json"].sort();
+if (JSON.stringify(files) !== JSON.stringify(expected)) {
+  console.error(`[test] the platform package would ship ${JSON.stringify(files)}, expected ${JSON.stringify(expected)}`);
+  process.exit(1);
+}
+console.log(`[test] the platform package ships ${files.join(", ")} (${report.unpackedSize} bytes unpacked)`);
+JS
+
+(cd "$WRAPPER" && npm pack --dry-run --json --ignore-scripts > "$work/wrapper.json")
+node - "$work/wrapper.json" <<'JS'
+const fs = require("node:fs");
+const report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))[0];
+const binaries = (report.files || []).map((f) => f.path).filter((f) => f.endsWith(".node"));
+if (binaries.length) {
+  console.error(`[test] npm would publish ${binaries.join(", ")} inside the wrapper`);
+  process.exit(1);
+}
+console.log(`[test] the wrapper ships ${report.entryCount} files and no binary`);
+JS
+
+echo "== install what a consumer gets"
+# --ignore-scripts, as the publish step packs: upstream's manifest keeps its dev
+# scripts (lightningcss: prepare = patch-package), which have nothing to run on here.
+(cd "$WRAPPER" && npm pack --ignore-scripts --pack-destination "$work/app" >/dev/null)
+(cd "$work/binding" && npm pack --ignore-scripts --pack-destination "$work/app" >/dev/null)
+(
+  cd "$work/app"
+  echo '{ "name": "lightningcss-riscv64-tests", "private": true }' > package.json
+  npm install --no-audit --no-fund --no-package-lock --ignore-scripts \
+    "$UVU" "./lightningcss-$version.tgz" "./$BINDING_PKG-$version.tgz" >/dev/null
+)
+installed="$work/app/node_modules/lightningcss"
+[ -f "$work/app/node_modules/$BINDING_PKG/$BINDING_NAME" ] || fail "npm did not install $BINDING_PKG"
+[ -f "$installed/node/index.mjs" ] || fail "npm did not install the wrapper"
+if find "$installed" -name '*.node' -print -quit | grep -q .; then
+  fail "the installed wrapper carries a .node file, so the binding package is not what gets loaded"
+fi
+
+# The loader must take the platform package, not the fallback next to the wrapper.
+(
+  cd "$work/app"
+  node -e '
+    const lc = require("lightningcss");
+    const want = require.resolve(process.argv[1]);
+    const loaded = Object.keys(require.cache).filter((p) => p.endsWith(".node"));
+    if (loaded.length !== 1 || loaded[0] !== want) {
+      console.error("[test] loaded", loaded, "expected", want);
+      process.exit(1);
+    }
+    const { code } = lc.transform({ filename: "a.css", code: Buffer.from(".a { color: #ff0000 }"), minify: true });
+    if (code.toString() !== ".a{color:red}") { console.error("[test] transform gave", code.toString()); process.exit(1); }
+    console.log("[test] loaded " + want + "; transform ok");
+  ' "$BINDING_PKG/$BINDING_NAME"
+)
+
+echo "== upstream's own tests (uvu, node/test)"
+mkdir -p "$installed/node/test"
+cp node/test/*.mjs "$installed/node/test/"
+status=0
+for t in "$installed"/node/test/*.mjs; do
+  echo "-- $(basename "$t")"
+  node "$t" || status=1
+done
+[ "$status" -eq 0 ] || fail "upstream's tests failed on riscv64"
+echo "[test] upstream's node/test suite passed"

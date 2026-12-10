@@ -173,8 +173,18 @@ def compare(ours: dict[str, bytes], base: dict[str, bytes], shape: str,
                 f"optionalDependencies are {sorted(after)}, expected upstream's "
                 f"{len(before)} plus {bindings}"
             )
+        # A recipe may drop the pack-time lifecycle scripts (prepare, prepack, postpack):
+        # npm < 11 runs them on pack/publish of a directory despite --ignore-scripts,
+        # and they are build-from-source steps upstream already ran. Nothing else may go.
+        pack_time = ("prepare", "prepack", "postpack")
+
+        def comparable(field: str, value):
+            if field == "scripts" and isinstance(value, dict):
+                value = {k: v for k, v in value.items() if k not in pack_time} or None
+            return value
+
         for field in ("main", "files", "engines", "scripts", "dependencies", "bin", "exports"):
-            if upstream_manifest.get(field) != manifest.get(field):
+            if comparable(field, upstream_manifest.get(field)) != comparable(field, manifest.get(field)):
                 problems.append(f"upstream field '{field}' did not survive")
     return added, removed, problems
 

@@ -1,0 +1,38 @@
+{
+  "name": "{{name}}",
+  "version": "{{version}}",
+  "license": "MPL-2.0",
+  "description": "A CSS parser, transformer, and minifier written in Rust",
+  "main": "{{main}}",
+  "browserslist": "last 2 versions, not dead",
+  "publishConfig": {
+    "access": "public",
+    "registry": "{{registry}}"
+  },
+  "funding": {
+    "type": "opencollective",
+    "url": "https://opencollective.com/parcel"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/parcel-bundler/lightningcss.git"
+  },
+  "engines": {
+    "node": ">= 12.0.0"
+  },
+  "files": [
+    "{{main}}"
+  ],
+  "resolutions": {
+    "lightningcss": "link:."
+  },
+  "os": [
+    "{{os}}"
+  ],
+  "cpu": [
+    "{{cpu}}"
+  ],
+  "libc": [
+    "{{libc}}"
+  ]
+}

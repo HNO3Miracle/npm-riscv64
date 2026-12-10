@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Proves that the *published* lightningcss wrapper works on real riscv64 hardware.
+#
+# The consumer's question (spec §12): after `npm install lightningcss` from the
+# registry we publish to, does npm pull the riscv64 binding through
+# optionalDependencies, does node/index.js find it by package name, and do transform
+# and bundle actually run on this CPU?
+#
+# Inputs come from the generated wrapper (scripts/physical_template.sh):
+# PHYSICAL_CONSUMER holds the consumer project npm installed into. Facts and checks go
+# back through physical_fact / physical_check.
+set -euo pipefail
+
+consumer="${PHYSICAL_CONSUMER:?physical.sh sets PHYSICAL_CONSUMER}"
+pkg=lightningcss
+pkg_dir="$consumer/node_modules/$pkg"
+[ -d "$pkg_dir" ] || {
+  echo "ERROR: $pkg is not installed in $consumer" >&2
+  exit 13
+}
+
+cat >"$PHYSICAL_WORK/verify.js" <<'JS'
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const consumer = process.env.PHYSICAL_CONSUMER;
+const emit = (kind, ...fields) => process.stdout.write([kind, ...fields].join('\t') + '\n');
+const pkgDir = path.join(consumer, 'node_modules', 'lightningcss');
+
+// 1. The wrapper is JavaScript only: a .node inside it would be offered to every CPU,
+//    and node/index.js would load it through its fallback instead of the package.
+const wrapperBinaries = fs.readdirSync(pkgDir, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.node'));
+assert.deepStrictEqual(wrapperBinaries.map((e) => e.name), [], 'the wrapper must not ship a .node file');
+emit('check', 'wrapper-is-javascript', 'ok', 'no .node file inside the wrapper');
+
+// 2. The binding arrives as an optional dependency, under the name the loader builds
+//    from detect-libc. Which ABI this runner gets follows from PHYSICAL_VARIANTS.
+const abi = ({ glibc: 'gnu', musl: 'musl' })[(process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0]];
+assert.ok(abi, `unknown ABI in PHYSICAL_VARIANTS: ${process.env.PHYSICAL_VARIANTS}`);
+const bindingName = `lightningcss-linux-riscv64-${abi}`;
+const bindingDir = path.join(consumer, 'node_modules', bindingName);
+assert.ok(fs.existsSync(bindingDir), `npm did not install ${bindingName}: optionalDependencies did not resolve`);
+const binding = path.join(bindingDir, `lightningcss.linux-riscv64-${abi}.node`);
+assert.ok(fs.existsSync(binding), `${bindingName} has no ${path.basename(binding)}`);
+emit('fact', 'binding', binding);
+emit('check', 'binding-package', 'ok', `${bindingName} installed with ${path.basename(binding)}`);
+
+// 3. Run it, through the consumer's own resolution.
+const lc = require(pkgDir);
+const loaded = Object.keys(require.cache).filter((p) => p.endsWith('.node'));
+assert.deepStrictEqual(loaded, [fs.realpathSync(binding)], `the loader picked ${loaded}, not ${binding}`);
+emit('check', 'loader', 'ok', `node/index.js loaded ${bindingName}`);
+
+const { code } = lc.transform({
+  filename: 'in.css',
+  code: Buffer.from('.a { color: #ff0000; transition: all .2s } .b { display: flex }'),
+  minify: true,
+  targets: { safari: 6 << 16 },
+});
+const out = code.toString();
+assert.ok(out.includes('color:red'), `transform lost the colour: ${out}`);
+assert.ok(out.includes('-webkit-'), `transform added no prefix for safari 6: ${out}`);
+emit('check', 'transform', 'ok', `${out.length} bytes, minified and prefixed`);
+
+const dir = fs.mkdtempSync(path.join(process.env.PHYSICAL_WORK, 'bundle-'));
+fs.writeFileSync(path.join(dir, 'a.css'), '@import "b.css"; .a { color: blue }');
+fs.writeFileSync(path.join(dir, 'b.css'), '.b { color: green }');
+const bundled = lc.bundle({ filename: path.join(dir, 'a.css') }).code.toString();
+assert.ok(bundled.includes('.b') && bundled.includes('.a'), `bundle dropped a rule: ${bundled}`);
+emit('check', 'bundle', 'ok', 'an @import was inlined');
+JS
+
+out="$PHYSICAL_WORK/verify.out"
+err="$PHYSICAL_WORK/verify.err"
+rc=0
+node "$PHYSICAL_WORK/verify.js" >"$out" 2>"$err" || rc=$?
+
+binding=""
+while IFS=$'\t' read -r kind a b c; do
+  case "$kind" in
+    fact)
+      physical_fact "$a" "$b"
+      if [ "$a" = "binding" ]; then binding="$b"; fi
+      ;;
+    check) physical_check "$a" "$b" "$c" ;;
+  esac
+done <"$out"
+
+if [ "$rc" -ne 0 ]; then
+  sed -e 's/^/  /' "$err" >&2
+  echo "ERROR: $pkg does not run on this hardware" >&2
+  exit 14
+fi
+[ -n "$binding" ] || { echo "ERROR: the binding path was not reported" >&2; exit 14; }
+physical_elf "$binding" || exit 14
+
+# Only one ABI executes here. The other platform package is usually not installed (npm
+# skips the libc that does not match); when it is, check presence and architecture.
+for abi in gnu musl; do
+  companion="$consumer/node_modules/lightningcss-linux-riscv64-$abi/lightningcss.linux-riscv64-$abi.node"
+  if [ ! -f "$companion" ]; then
+    physical_check "companion-$abi" unknown "not installed here (optional dependency for the other libc)"
+    continue
+  fi
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+done

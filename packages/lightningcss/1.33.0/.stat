@@ -1,0 +1,85 @@
+# Metadata for lightningcss 1.33.0 (see docs/recipe-spec.md).
+#
+# Upstream publishes the wrapper "lightningcss" (JavaScript in node/, no binary) and one
+# platform package per target, "lightningcss-<platform>-<arch>-<abi>", which holds a
+# single .node file. None of them is riscv64. The wrapper's loader (node/index.js) needs
+# no change: it builds the package name from process.platform, process.arch and
+# detect-libc, so on riscv64 it already asks for lightningcss-linux-riscv64-gnu or
+# lightningcss-linux-riscv64-musl. This recipe therefore changes no source: it builds
+# the binding for riscv64, publishes it under that name, and republishes the wrapper
+# with two more optional dependencies - the same shape as the rolldown recipe.
+#
+# vite 8 depends on lightningcss directly, so this package is also half of what vite
+# needs on riscv64 (the other half is rolldown).
+upstream:
+  repo: https://github.com/parcel-bundler/lightningcss
+  ref: v1.33.0
+
+# A Rust workspace, cross-built on amd64 (minutes) instead of under qemu (hours);
+# the test step still loads the binding on riscv64.
+toolchain: cross
+
+# The loader picks -gnu or -musl with detect-libc, so both are built: one platform
+# package per ABI, each in its own directory (a publish packs a directory wholesale).
+variants: [glibc, musl]
+artifacts:
+  glibc: out/binding-glibc/*.node
+  musl: out/binding-musl/*.node
+
+npm_publish:
+  - role: binding
+    name: lightningcss-linux-riscv64-gnu
+    version: 1.33.0
+    dir: out/binding-glibc
+    os: linux
+    cpu: riscv64
+    libc: glibc
+    main: lightningcss.linux-riscv64-gnu.node
+    # Upstream's platform manifests are generated at release time; the template mirrors
+    # them field for field (files, engines, resolutions, browserslist, funding), so the
+    # riscv64 package differs from the x64 one only where the architecture differs.
+    manifest_shape: template
+    manifest_template: templates/package.json
+    readme: templates/README.md
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  - role: binding
+    name: lightningcss-linux-riscv64-musl
+    version: 1.33.0
+    dir: out/binding-musl
+    os: linux
+    cpu: riscv64
+    libc: musl
+    main: lightningcss.linux-riscv64-musl.node
+    manifest_shape: template
+    manifest_template: templates/package.json
+    readme: templates/README.md
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  - role: main
+    name: lightningcss
+    version: 1.33.0
+    dir: out/lightningcss
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+    # The wrapper is upstream's published tarball (staged by commands/fetch, pinned by
+    # digest); only the two optional dependencies below and publishConfig.registry are
+    # written, so upstream's eleven platform packages stay listed untouched.
+    manifest_shape: upstream
+    optional_dependencies:
+      - lightningcss-linux-riscv64-gnu
+      - lightningcss-linux-riscv64-musl
+
+# Hardware verification (§12): the read side is the group repository, which needs no
+# credential. The runner is a glibc riscv64 machine, so it executes the -gnu binding;
+# commands/verify checks what it can about -musl without executing it.
+physical:
+  registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  auth: none
+  source: registry
+  variants: [glibc]

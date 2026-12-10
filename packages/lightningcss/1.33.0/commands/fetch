@@ -1,0 +1,67 @@
+#!/bin/bash
+# Two sources, the same split as the rolldown recipe:
+#
+#   1. the Rust workspace at an immutable tag - this is what gets rebuilt;
+#   2. the published npm wrapper - node/*.js, *.mjs, *.d.ts and *.flow, which is
+#      architecture independent. Upstream generates the .flow files and the d.ts at
+#      release time (scripts/build-flow.js, build-ast), so the tarball is the one copy
+#      of the wrapper that is exactly what upstream shipped.
+#
+# The wrapper tarball is pinned by digest and fetched from the baseline registry
+# (RUYI_NPM_BASELINE), never from the group: in the group this project's own
+# lightningcss@1.33.0 would answer, which is a different tarball.
+set -euo pipefail
+
+SRC_DIR="${SRC_DIR:-src}"
+TMP_DIR="${TMP_DIR:-.fetch-tmp}"
+UPSTREAM_REPO="https://github.com/parcel-bundler/lightningcss"
+UPSTREAM_REF="v1.33.0"
+BASELINE="${RUYI_NPM_BASELINE:?RUYI_NPM_BASELINE is not set; the wrapper is fetched from upstream}"
+GLUE_URL="${BASELINE%/}/lightningcss/-/lightningcss-1.33.0.tgz"
+GLUE_SHA512="5a4503ae88ee26cd3192019fdae756c5adf21814713edc54901efd8ba68264b46073b3ccf1f65ef53a2c7cf0dcbc4a5065bb850129c762644b04b51b98b38820"
+
+echo "[fetch] route upstream: $UPSTREAM_REPO@$UPSTREAM_REF"
+rm -rf "$SRC_DIR"
+if ! git clone --quiet --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" "$SRC_DIR" 2>/dev/null; then
+  echo "  [fetch] shallow clone of '$UPSTREAM_REF' failed, retrying with a full clone" >&2
+  rm -rf "$SRC_DIR"
+  git clone --quiet "$UPSTREAM_REPO" "$SRC_DIR" || exit 1
+  git -C "$SRC_DIR" checkout --quiet "$UPSTREAM_REF" || exit 1
+fi
+
+echo "[fetch] route npm: $GLUE_URL"
+mkdir -p "$TMP_DIR"
+curl -sSfL -o "$TMP_DIR/lightningcss-1.33.0.tgz" "$GLUE_URL"
+echo "${GLUE_SHA512}  ${TMP_DIR}/lightningcss-1.33.0.tgz" | sha512sum -c - >/dev/null
+
+# The wrapper goes inside the source tree so the build, the artifact paths and the
+# publish directory all stay relative to one root.
+rm -rf "$SRC_DIR/out/lightningcss"
+mkdir -p "$SRC_DIR/out/lightningcss"
+tar xzf "$TMP_DIR/lightningcss-1.33.0.tgz" -C "$SRC_DIR/out/lightningcss" --strip-components=1
+for f in package.json node/index.js node/index.mjs; do
+  test -f "$SRC_DIR/out/lightningcss/$f" || {
+    echo "ERROR: the npm tarball has no $f" >&2
+    exit 1
+  }
+done
+
+# npm runs a directory's pack-time lifecycle scripts (prepare, prepack, postpack) when
+# it packs or publishes that directory, and before npm 11 it does so even with
+# --ignore-scripts (measured: 9.2.0, 10.8.2 and 10.9.4 all run them; 11.6.2 does not).
+# The test image ships npm 9 and the publish runner npm 10. Upstream's are
+# build-from-source steps it already ran to make this tarball, and they cannot run
+# here, so they are removed from the staged manifest. A consumer installing from a
+# registry never runs them, so nothing a consumer sees changes; every other field,
+# install-time scripts included, stays upstream's.
+node - "$SRC_DIR/out/lightningcss/package.json" <<'JS'
+const fs = require("node:fs");
+const file = process.argv[2];
+const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+const dropped = ["prepare", "prepack", "postpack"].filter((k) => pkg.scripts && k in pkg.scripts);
+for (const k of dropped) delete pkg.scripts[k];
+fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+console.log("[fetch] pack-time scripts removed from the wrapper manifest: " + (dropped.join(", ") || "none"));
+JS
+
+echo "[fetch] rust sources at $SRC_DIR ($(ls -A "$SRC_DIR" | wc -l) entries), js wrapper at $SRC_DIR/out/lightningcss"
