@@ -872,6 +872,15 @@ is where the environment work happens:
   `[SKIP]` for the rest instead of failing them. `--physical-registry <url>` rewrites
   `physical.registry`, so a fork verifies against its own group repository without
   editing a recipe.
+* A recipe that declares `physical:` and has no `commands/verify` is a **failure**, not
+  a skip, and it fails in the pull request: the recipe promised a hardware check, so
+  quietly dropping it would deliver a package nobody verified. `physical.template.yml`
+  cannot be rendered for such a recipe by construction, which is why the check does not
+  wait for the publish job to say so.
+* The publish job renders the hardware action only when the recipe claims it -
+  `scripts/physical_claim.py` answers once, with three exit codes: `0` claim the
+  template can honour (render), `1` no `physical:` section (render nothing, schedule
+  nothing), `2` a claim with a hole in it (fail).
 
 ### 12.2 The install step
 

@@ -148,6 +148,7 @@ test fails, read the diff - when the change is intended, refresh the snapshot wi
 | level | command | covers |
 | --- | --- | --- |
 | L0 | `python3 -m unittest discover -s tests` | renderer, layering, change detection, rendered YAML validity, golden snapshot of the reference recipe |
+| L0 | `python3 scripts/render.py --check-all` | both actions for every recipe, and the recipe-level consistency the publish job relies on (a `physical:` claim without `commands/verify` fails here, not after the merge) |
 | L1 | `python3 tests/run_action_locally.py --pkg bufferutil --ver 4.2.0` | the rendered action actually fetches, builds and tests under riscv64 emulation |
 | L2 | `python3 tests/l2_publish.py` | publish order A→B, idempotency, manifest merge, name identity, partial-failure re-entry (verdaccio) |
 | L2 | `python3 tests/verify_published.py bufferutil 4.2.0` | what the registry serves, compared file by file with upstream's own tarball (`--shape prebuild\|wrapper\|platform\|payload`; `--changed <path>` names a file the recipe rewrites on purpose) |

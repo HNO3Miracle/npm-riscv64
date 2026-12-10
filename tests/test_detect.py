@@ -173,6 +173,19 @@ class DetectTests(unittest.TestCase):
             [("@scope/demo", "2.0.0"), ("plain", "1.0.0"), ("plain", "1.1.0")],
         )
 
+    def test_a_recipe_change_requests_the_render_self_check(self):
+        # A recipe-only pull request is the shape every outside contributor sends, and it
+        # used to skip the render check entirely: whatever the recipe could not render was
+        # discovered at publish time, after the merge. Every recipe change now renders.
+        self.repo.write("packages/plain/1.1.0/commands/build", "echo build-v2\n")
+        result = self.run_detect()
+        self.assertTrue(result["self_check"])
+        self.assertEqual(sorted(result["targets"]), [("plain", "1.1.0")])
+
+    def test_a_template_change_requests_the_render_self_check(self):
+        self.repo.write(".github/templates/action.template.yml", "# changed\n")
+        self.assertTrue(self.run_detect()["self_check"])
+
     def test_documentation_change_builds_nothing(self):
         self.repo.write("README.md", "docs\n")
         result = self.run_detect()

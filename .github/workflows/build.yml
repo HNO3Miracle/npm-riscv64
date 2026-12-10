@@ -491,6 +491,21 @@ jobs:
           PHYSICAL_REGISTRY: ${{ vars.PHYSICAL_REGISTRY }}
         run: |
           set -euo pipefail
+          # Not every recipe is verified on silicon, so not every recipe has this action
+          # to render. The claim is one script's answer rather than a guess here, and a
+          # recipe that *claims* hardware verification without the snippet to run it fails
+          # loudly: this render runs after the merge, which is exactly the wrong moment to
+          # learn that a recipe promised a check it cannot deliver.
+          rc=0
+          python3 scripts/physical_claim.py --pkg "${{ matrix.publish.pkg }}" \
+            --ver "${{ matrix.publish.ver }}" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "no hardware action: this recipe does not claim hardware verification"
+               exit 0 ;;
+            *) echo "ERROR: this recipe claims hardware verification but cannot deliver it"
+               exit 1 ;;
+          esac
           args=(
             --pkg "${{ matrix.publish.pkg }}"
             --ver "${{ matrix.publish.ver }}"

@@ -105,7 +105,13 @@ def path_rules(
       have changed just because a template byte did.
     * ``self_check`` - whether the renderer should be checked with ``--check-all``.
     """
-    self_check = False
+    # `self_check` gates `render.py --check-all` (and the npm wiring check) in the detect
+    # job, and it has to cover everything that can make a *rendered* action wrong: the
+    # templates, the renderer, the mirror table, and any recipe at all. It used to fire
+    # only for `scripts/`, so a recipe-only pull request - the shape every outside
+    # contributor sends - never rendered anything, and a recipe whose hardware action
+    # could not be produced was discovered at publish time, after the merge.
+    self_check = bool(rebuild_all)
     global_inputs = bool(rebuild_all)
     selected: dict[tuple[str, str], rl.Target] = {}
     root_prefix = root.name + "/"
@@ -113,8 +119,7 @@ def path_rules(
     for path in changed:
         if path == template_path or path.startswith(GLOBAL_INPUT_PREFIXES):
             global_inputs = True
-            if path.startswith("scripts/"):
-                self_check = True
+            self_check = True
             print(f"# global build input changed: {path}", file=sys.stderr)
             continue
         if not path.startswith(root_prefix):
@@ -126,6 +131,7 @@ def path_rules(
             print(f"# ignoring {path}: not inside a package directory", file=sys.stderr)
             continue
         pkg, ver = parsed
+        self_check = True
 
         if ver == rl.COMMON_DIR:
             versions = rl.versions_of(root, pkg)

@@ -288,6 +288,68 @@ class PhysicalTemplateTests(unittest.TestCase):
             render.render_target(self.tmp / "packages", "demo", "1.0.0", PHYSICAL_TEMPLATE, {})
         self.assertIn("physical", str(caught.exception))
 
+    def test_check_all_fails_a_recipe_that_promises_a_hardware_check_it_cannot_run(self):
+        # The publish job renders this action after the merge, so a recipe whose
+        # physical: section has no verify snippet has to fail earlier than that. Skipping
+        # it silently was worse: the package ships without the verification it advertised.
+        (self.tmp / "packages" / "demo" / "1.0.0" / "commands" / "verify").unlink()
+        out = subprocess.run(
+            [sys.executable, "scripts/render.py", "--check-all", "--root", str(self.tmp / "packages")],
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn("physical", out.stdout)
+        self.assertIn("verify", out.stdout)
+
+    def test_check_all_skips_a_recipe_without_a_physical_section(self):
+        stat = STAT_WITH_PHYSICAL.replace(
+            "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n", ""
+        ).format(name="@demo/demo", ver="1.0.0")
+        stage_recipe(self.tmp, stat=stat, verify=None, pkg="plain")
+        out = subprocess.run(
+            [sys.executable, "scripts/render.py", "--check-all", "--root", str(self.tmp / "packages")],
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn("[SKIP] plain@1.0.0", out.stdout)
+
+    def test_the_claim_script_answers_the_three_cases(self):
+        # 0 renders, 1 skips, 2 is a broken promise - the publish job branches on exactly
+        # these, so the numbers are part of the contract.
+        good = subprocess.run(
+            [sys.executable, "scripts/physical_claim.py", "--pkg", "demo", "--ver", "1.0.0",
+             "--root", str(self.tmp / "packages")], cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+        (self.tmp / "packages" / "demo" / "1.0.0" / "commands" / "verify").unlink()
+        broken = subprocess.run(
+            [sys.executable, "scripts/physical_claim.py", "--pkg", "demo", "--ver", "1.0.0",
+             "--root", str(self.tmp / "packages")], cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(broken.returncode, 2, broken.stdout)
+        self.assertIn("claims hardware verification but", broken.stdout)
+
+        stat = STAT_WITH_PHYSICAL.replace(
+            "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n", ""
+        ).format(name="@demo/plain", ver="1.0.0")
+        stage_recipe(self.tmp, stat=stat, verify=None, pkg="plain")
+        none = subprocess.run(
+            [sys.executable, "scripts/physical_claim.py", "--pkg", "plain", "--ver", "1.0.0",
+             "--root", str(self.tmp / "packages")], cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(none.returncode, 1, none.stdout)
+        self.assertIn("no hardware verification", none.stdout)
+
+    def test_the_publish_job_asks_the_claim_script_before_rendering(self):
+        # The gate is a line of workflow, so nothing else can catch it drifting back to
+        # "render for every recipe" - which is the bug this whole claim exists for.
+        build = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/physical_claim.py", build)
+        render_step = build[build.index("name: Render the hardware action"):]
+        head = render_step[: render_step.index("python3 scripts/render.py")]
+        self.assertIn("physical_claim.py", head)
+
     def test_a_verify_step_without_physical_config_is_refused(self):
         stat = STAT_WITH_PHYSICAL.format(name="@demo/demo", ver="1.0.0").replace(
             "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n",

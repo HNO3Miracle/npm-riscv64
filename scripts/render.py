@@ -1183,15 +1183,38 @@ def cmd_check_all(args: argparse.Namespace) -> int:
         print(f"[FAIL] repository: {problem}")
 
     for template in templates:
+        if not template.is_file():
+            failures += 1
+            print(f"[FAIL] template missing: {template} (rendered actions cannot be checked)")
+            continue
         physical = is_physical_template(template.name)
         for target in targets:
             if physical:
                 stat = rl.load_stat(target)
-                layers = rl.resolve_layers(root, target)
-                if not stat.get("physical") or "verify" not in layers.commands:
+                # Two different situations, and conflating them was a hole: a recipe
+                # without a `physical:` section simply is not hardware-verified, while a
+                # recipe that declares `physical:` has promised a hardware check - if it
+                # then has no snippet to run, the promise is broken and the hardware run
+                # would verify nothing. Skipping the second one silently shipped that.
+                if not stat.get("physical"):
                     print(
-                        f"[SKIP] {target.ident}  (physical: the recipe does not claim "
-                        "hardware verification - no physical: section or no verify snippet)"
+                        f"[SKIP] {target.ident}  (physical: no physical: section, so this "
+                        "recipe does not claim hardware verification)"
+                    )
+                    continue
+                layers = rl.resolve_layers(root, target)
+                missing = [
+                    name
+                    for name in rl.required_snippets_for(template.name)
+                    if name not in layers.commands
+                ]
+                if missing:
+                    failures += 1
+                    print(f"[FAIL] {target.ident} ({template.name})")
+                    print(
+                        f"       the recipe declares physical: but commands/"
+                        f"{', commands/'.join(missing)} is missing - the hardware run "
+                        "would have nothing to verify"
                     )
                     continue
             try:
