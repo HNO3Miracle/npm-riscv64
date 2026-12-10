@@ -25,5 +25,7 @@ printf "%s\n" "$needed"
 printf "%s\n" "$needed" | grep -qx "libc.so.6" || { echo "ERROR: not linked against glibc" >&2; exit 1; }
 
 # The wrapper directory holds only the overlay: the publish step copies it into upstream's tarball.
-cp "$RECIPE_DIR/templates/install.js" "$WRAPPER/install.js"
+# CI exports RECIPE_DIR to the test step only; the repository is mounted at /w in the build container.
+recipe_dir="${RECIPE_DIR:-/w/packages/bun/1.4.5}"
+cp "$recipe_dir/templates/install.js" "$WRAPPER/install.js"
 echo "[build] $(du -h "$PLATFORM/bin/bun" | cut -f1) bun, $(ls "$PLATFORM/lib" | wc -l) libraries"
