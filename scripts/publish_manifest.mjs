@@ -72,6 +72,7 @@ if (mode === "--shell") {
     // Space separated: overlay paths are validated to contain no whitespace.
     OVERLAY: (spec.overlay || []).join(" "),
     ALLOW_OVERWRITE: spec.allow_overwrite ? "true" : "",
+    TAG: spec.tag || "latest",
   };
   for (const [key, value] of Object.entries(scalars)) {
     console.log("P_" + key + "=" + shellQuote(value));

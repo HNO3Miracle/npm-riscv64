@@ -160,11 +160,13 @@ publish_pkg() {
   set +e
   if [ -n "$fetch_retries" ]; then
     npm publish "$abs_dir" --registry "$P_REGISTRY" --access public --force \
+      --tag "$P_TAG" \
       --ignore-scripts --no-audit --no-fund --loglevel http \
       --fetch-timeout "$fetch_timeout" --fetch-retries "$fetch_retries" 2>&1 |
       tee "$out_file"
   else
     npm publish "$abs_dir" --registry "$P_REGISTRY" --access public --force \
+      --tag "$P_TAG" \
       --ignore-scripts --no-audit --no-fund --loglevel http \
       --fetch-timeout "$fetch_timeout" 2>&1 |
       tee "$out_file"
@@ -323,6 +325,7 @@ publish_pkg <<'PUBLISH_SPEC'
   "os": "linux",
   "readme_text": "# `@rolldown/binding-linux-riscv64-gnu`\n\nThis is the **riscv64gc-unknown-linux-gnu** binary for `@rolldown/binding`\n",
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "1.3.3"
 }
 PUBLISH_SPEC
@@ -385,6 +388,7 @@ publish_pkg <<'PUBLISH_SPEC'
   "os": "linux",
   "readme_text": "# `@rolldown/binding-linux-riscv64-musl`\n\nThis is the **riscv64gc-unknown-linux-gnu** binary for `@rolldown/binding`\n",
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "1.3.3"
 }
 PUBLISH_SPEC
@@ -400,6 +404,7 @@ publish_pkg <<'PUBLISH_SPEC'
     "@rolldown/binding-linux-riscv64-musl": "1.3.3"
   },
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "1.3.3"
 }
 PUBLISH_SPEC

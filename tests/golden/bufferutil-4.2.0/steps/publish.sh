@@ -160,11 +160,13 @@ publish_pkg() {
   set +e
   if [ -n "$fetch_retries" ]; then
     npm publish "$abs_dir" --registry "$P_REGISTRY" --access public --force \
+      --tag "$P_TAG" \
       --ignore-scripts --no-audit --no-fund --loglevel http \
       --fetch-timeout "$fetch_timeout" --fetch-retries "$fetch_retries" 2>&1 |
       tee "$out_file"
   else
     npm publish "$abs_dir" --registry "$P_REGISTRY" --access public --force \
+      --tag "$P_TAG" \
       --ignore-scripts --no-audit --no-fund --loglevel http \
       --fetch-timeout "$fetch_timeout" 2>&1 |
       tee "$out_file"
@@ -280,6 +282,7 @@ publish_pkg <<'PUBLISH_SPEC'
     "prebuilds/linux-riscv64"
   ],
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "4.2.0"
 }
 PUBLISH_SPEC

@@ -502,14 +502,26 @@ def _publish_spec(entry: dict, entries: list[dict], recipe_dir: Path | str) -> d
         spec["allow_overwrite"] = bool(entry.get("allow_overwrite"))
 
     optional: dict[str, str] = {}
+    # Explicit alias specs first: an alias name is one npm never resolves from a registry,
+    # and its spec points at a (name, version) pair this recipe publishes (CX10). The
+    # upstream wrapper addresses its platform payloads this way, because the payloads are
+    # versions of the same package rather than packages of their own.
+    for item in entry.get("optional_dependency_specs") or []:
+        if isinstance(item, dict) and item.get("name") and item.get("spec"):
+            optional[str(item["name"])] = str(item["spec"])
     for dep in entry.get("optional_dependencies") or []:
         dep_name = str(dep)
+        if dep_name in optional:
+            continue
         for candidate in entries:
             if str(candidate.get("name")) == dep_name:
                 optional[dep_name] = str(candidate.get("version") or "")
                 break
     if optional:
         spec["optional"] = optional
+    # Which dist-tag this publish takes. A suffixed platform version must never land on
+    # `latest` (CX4), so the tag travels in the spec and reaches npm publish as --tag.
+    spec["tag"] = str(entry.get("tag") or "latest")
 
     template = entry.get("manifest_template")
     if template:
@@ -538,28 +550,40 @@ def _publish_spec(entry: dict, entries: list[dict], recipe_dir: Path | str) -> d
 
 
 def _publish_order(entries: list[dict]) -> list[dict]:
-    """Platform packages first, then topological order over ``requires``."""
+    """Platform packages first, then topological order over ``requires``.
+
+    Visited by (name, version), not by name: a recipe may publish several versions of one
+    package - the upstream layout where a platform payload is "@demo/cli@<ver>-linux-x64"
+    (CX10) - and de-duplicating by name would silently drop the second one.
+    """
     by_name = {str(e.get("name")): e for e in entries if isinstance(e, dict)}
     platform_roles = {"binary", "binding"}
 
     def deps(entry: dict) -> list[str]:
         return [str(d) for d in (entry.get("requires") or [])]
 
+    def ident(entry: dict) -> tuple[str, str]:
+        return (str(entry.get("name")), str(entry.get("version") or ""))
+
     ordered: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     pending = sorted(
         [e for e in entries if isinstance(e, dict)],
-        key=lambda e: (0 if e.get("role") in platform_roles else 1, str(e.get("name"))),
+        key=lambda e: (
+            0 if e.get("role") in platform_roles else 1,
+            str(e.get("name")),
+            str(e.get("version") or ""),
+        ),
     )
 
     def visit(entry: dict) -> None:
-        name = str(entry.get("name"))
-        if name in seen:
+        key = ident(entry)
+        if key in seen:
             return
         for dep in deps(entry):
             if dep in by_name:
                 visit(by_name[dep])
-        seen.add(name)
+        seen.add(key)
         ordered.append(entry)
 
     for entry in pending:

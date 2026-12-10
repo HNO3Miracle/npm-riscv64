@@ -705,8 +705,18 @@ def validate_variants(target: Target, stat: dict, problems: list[str]) -> list[s
     for index, entry in enumerate(stat.get("npm_publish") or []):
         if not isinstance(entry, dict):
             continue
+        # An alias dependency is not a package this recipe publishes under that name - the
+        # spec inside optional_dependency_specs points at the real (name, version) pair,
+        # and _validate_publish_entries checks that pair exists (CX10).
+        aliases = {
+            str(item.get("name"))
+            for item in (entry.get("optional_dependency_specs") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
         for dep in entry.get("optional_dependencies") or []:
             dep_name = str(dep)
+            if dep_name in aliases:
+                continue
             if "riscv64" in dep_name.lower() and dep_name not in published:
                 problems.append(
                     f"npm_publish[{index}].optional_dependencies references '{dep_name}', "
@@ -881,9 +891,14 @@ def _validate_upstream_increments(target: Target, increments) -> list[str]:
 
 def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
     problems: list[str] = []
-    names: list[str] = []
+    # Keyed by (name, version), not by name: upstream ships a platform payload as a
+    # *version* of the same package ("@openai/codex@0.174.0-linux-x64"), so a recipe
+    # legitimately publishes several versions of one name from one directory (CX10).
+    # What must not repeat is the exact (name, version) pair - that is publishing twice.
+    keys: list[tuple[str, str]] = []
     versions: dict[str, str] = {}
-    roles: dict[str, str] = {}
+    roles: dict[tuple[str, str], str] = {}
+    published: list[tuple[str, str]] = []
 
     for index, entry in enumerate(publish):
         where = f"npm_publish[{index}]"
@@ -893,22 +908,47 @@ def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
         role = entry.get("role")
         name = entry.get("name")
         version = entry.get("version")
+        tag = entry.get("tag")
         if role not in ROLES:
             problems.append(f"{where}.role must be one of {ROLES}")
         if not name:
             problems.append(f"{where}.name is required")
-        elif name in names:
-            problems.append(f"{where}.name '{name}' is duplicated")
+        elif (str(name), str(version or "")) in keys:
+            problems.append(f"{where}: {name}@{version} is duplicated")
         else:
-            names.append(name)
-            versions[name] = str(version or "")
-            roles[name] = str(role or "")
+            keys.append((str(name), str(version or "")))
+            versions[str(name)] = str(version or "")
+            # Keyed by (name, version): upstream publishes several versions of one name,
+            # so a name alone does not identify which package a role belongs to (CX10).
+            roles[(str(name), str(version or ""))] = str(role or "")
+            published.append((str(name), str(version or "")))
         if not version:
             problems.append(f"{where}.version is required")
-        elif str(version) != target.ver:
+        elif str(version) != target.ver and not str(version).startswith(f"{target.ver}-"):
             problems.append(
-                f"{where}.version '{version}' does not match the recipe version "
-                f"directory '{target.ver}' (one directory describes one release)"
+                f"{where}.version '{version}' is neither the recipe version "
+                f"'{target.ver}' nor a suffixed version of it ('{target.ver}-<tag>'); "
+                "one directory describes one release, and a platform payload is that "
+                "release under its own version (CX10)"
+            )
+        # A suffixed version must not carry the `latest` tag (CX4): publishing
+        # "0.174.0-linux-riscv64" as latest points dist-tags.latest at a package that
+        # has no JS entry point, and every consumer of the name would break.
+        if str(version or "") != target.ver:
+            if not tag:
+                problems.append(
+                    f"{where}: version '{version}' differs from the recipe version, so it "
+                    "must declare its own dist-tag (tag: linux-riscv64) - publishing it as "
+                    "latest would hijack the name for consumers of the JS package"
+                )
+            elif str(tag) == "latest":
+                problems.append(
+                    f"{where}: tag must not be 'latest' for the suffixed version '{version}'"
+                )
+        elif tag is not None and str(tag) != "latest":
+            problems.append(
+                f"{where}: tag '{tag}' is pointless on the recipe version itself; the main "
+                "package owns 'latest'"
             )
         if not entry.get("dir"):
             problems.append(f"{where}.dir is required (path inside the source tree)")
@@ -977,6 +1017,50 @@ def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
     for index, entry in enumerate(publish):
         if not isinstance(entry, dict):
             continue
+        specs = entry.get("optional_dependency_specs")
+        if specs is None:
+            continue
+        if not isinstance(specs, list) or not specs:
+            problems.append(
+                f"npm_publish[{index}].optional_dependency_specs must be a non-empty list "
+                "of {name, spec} items"
+            )
+            continue
+        if entry.get("role") != "main":
+            problems.append(
+                f"npm_publish[{index}].optional_dependency_specs belongs on the main package"
+            )
+        for item in specs:
+            if not isinstance(item, dict):
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs items must be mappings"
+                )
+                continue
+            alias = str(item.get("name") or "")
+            spec = str(item.get("spec") or "")
+            if not alias or not spec.startswith("npm:"):
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs item needs a name and a "
+                    "spec of the form npm:<published-name>@<published-version>"
+                )
+                continue
+            target_name, _, target_version = spec[len("npm:"):].rpartition("@")
+            if (target_name, target_version) not in published:
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs '{alias}' -> '{spec}' "
+                    "does not name a platform package this recipe publishes "
+                    f"({', '.join(f'{n}@{v}' for n, v in published)})"
+                )
+            elif roles.get((target_name, target_version)) not in PLATFORM_ROLES:
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs '{alias}' points at "
+                    f"{target_name}@{target_version}, which is "
+                    f"role={roles.get((target_name, target_version))}; "
+                    "an alias has to point at a platform package"
+                )
+    for index, entry in enumerate(publish):
+        if not isinstance(entry, dict):
+            continue
         deps = entry.get("optional_dependencies")
         if deps is None:
             continue
@@ -988,17 +1072,28 @@ def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
                 f"npm_publish[{index}].optional_dependencies belongs on the main package "
                 "(the package that references the platform ones)"
             )
+        aliases = {
+            str(item.get("name")): str(item.get("spec"))
+            for item in (entry.get("optional_dependency_specs") or [])
+            if isinstance(item, dict)
+        }
         for dep in deps:
             dep_name = str(dep)
+            if dep_name in aliases:
+                # An alias dependency is a name npm never resolves from a registry: the
+                # spec directs it at a published (name, version) pair, which is how the
+                # upstream wrapper addresses its platform payloads (CX10).
+                continue
             if dep_name not in versions:
                 problems.append(
                     f"npm_publish[{index}].optional_dependencies references unknown package "
                     f"'{dep_name}'"
                 )
-            elif roles.get(dep_name) not in PLATFORM_ROLES:
+            elif roles.get((dep_name, versions.get(dep_name, ""))) not in PLATFORM_ROLES:
                 problems.append(
                     f"npm_publish[{index}].optional_dependencies '{dep_name}' is "
-                    f"role={roles.get(dep_name)}; it must be a platform package"
+                    f"role={roles.get((dep_name, versions.get(dep_name, '')))}; "
+                    "it must be a platform package"
                 )
             elif versions[dep_name] != str(entry.get("version") or ""):
                 problems.append(
