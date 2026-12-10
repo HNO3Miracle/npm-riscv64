@@ -64,7 +64,8 @@ def elf_machine(data: bytes) -> int | None:
 
 
 def compare(ours: dict[str, bytes], base: dict[str, bytes], shape: str,
-            bindings: list[str], arch: dict[str, str | None] | None = None
+            bindings: list[str], arch: dict[str, str | None] | None = None,
+            allowed_changed: list[str] | None = None
             ) -> tuple[list[str], list[str], list[str]]:
     """Return (added, removed, problems) for the shape the recipe publishes."""
     arch = arch or {}
@@ -72,8 +73,19 @@ def compare(ours: dict[str, bytes], base: dict[str, bytes], shape: str,
     added = sorted(set(ours) - set(base))
     removed = sorted(set(base) - set(ours))
     changed = sorted(p for p in (set(base) & set(ours)) if digest(base[p]) != digest(ours[p]))
+    # A recipe may declare files it deliberately rewrites (the launcher patch a
+    # same-version republish needs, CX3). They stay listed in `changed` - naming them is
+    # the review - and only the *undeclared* ones are a failure.
+    allowed_changed = allowed_changed or []
     problems: list[str] = []
-    if shape == "platform":
+    if shape in ("platform", "payload"):
+        # `payload` is the same package shape with a different payload kind: upstream's
+        # platform package for codex is a native executable tree under vendor/<triple>,
+        # not a Node addon, so there is no `main` to point at and the reference tarball
+        # is read for its *manifest fields*, not for a file list - the file list is what
+        # the recipe's artifacts glob decides (Phase A ships fewer files than upstream's
+        # x64 payload on purpose: voice and code-mode-host come later, CX5).
+        payload = shape == "payload"
         # Upstream's platform tarball for another CPU is the reference. The layout has
         # to be the same once the architecture-specific binary name is normalized
         # (<something>.node), and the manifest may differ only where the architecture
@@ -81,7 +93,25 @@ def compare(ours: dict[str, bytes], base: dict[str, bytes], shape: str,
         def layout(paths: set[str]) -> set[str]:
             return {p if not p.endswith(".node") else "<binary>.node" for p in paths}
 
-        if layout(set(ours)) != layout(set(base)):
+        if payload:
+            # One triple directory, nothing outside `vendor/` and the manifest: that is
+            # the whole shape a launcher reads.
+            triples = {path.split("/")[1] for path in ours if path.startswith("vendor/")}
+            strays = [
+                path for path in ours
+                if path != "package.json" and not path.startswith("vendor/")
+            ]
+            if len(triples) != 1:
+                problems.append(f"the payload has {len(triples)} triple directories: {sorted(triples)}")
+            if strays:
+                problems.append(f"files outside vendor/ and package.json: {strays}")
+            for path, blob in sorted(ours.items()):
+                if path.endswith(".json") or path == "package.json":
+                    continue
+                machine = elf_machine(blob)
+                if machine != 243:
+                    problems.append(f"{path} is not a RISC-V ELF (e_machine={machine})")
+        elif layout(set(ours)) != layout(set(base)):
             problems.append(
                 "layout differs from the reference: "
                 f"{sorted(layout(set(ours)))} vs {sorted(layout(set(base)))}"
@@ -111,20 +141,28 @@ def compare(ours: dict[str, bytes], base: dict[str, bytes], shape: str,
             )
         if (ours_manifest.get("publishConfig") or {}).get("access") != "public":
             problems.append("manifest publishConfig.access is not public (a scoped package needs it)")
-        if not str(ours_manifest.get("main", "")).endswith(".node"):
+        if payload:
+            if ours_manifest.get("main") is not None:
+                problems.append(
+                    f"manifest main is {ours_manifest.get('main')!r}; a native payload has "
+                    f"no JS entrypoint - the launcher finds bin/<triple> itself"
+                )
+        elif not str(ours_manifest.get("main", "")).endswith(".node"):
             problems.append(f"manifest main is {ours_manifest.get('main')!r}, expected a .node file")
     elif shape == "prebuild":
         if removed:
             problems.append(f"upstream files missing from the published package: {removed}")
-        if changed not in ([], ["package.json"]):
-            problems.append(f"files changed beyond the manifest: {changed}")
+        unexpected = [p for p in changed if p != "package.json" and p not in allowed_changed]
+        if unexpected:
+            problems.append(f"files changed beyond the manifest: {unexpected}")
     else:
         if added:
             problems.append(f"the wrapper gained files: {added}")
         if removed:
             problems.append(f"upstream files missing from the published package: {removed}")
-        if changed not in ([], ["package.json"]):
-            problems.append(f"files changed beyond the manifest: {changed}")
+        unexpected = [p for p in changed if p != "package.json" and p not in allowed_changed]
+        if unexpected:
+            problems.append(f"files changed beyond the manifest: {unexpected}")
         upstream_manifest = json.loads(base.get("package.json", b"{}"))
         manifest = json.loads(ours.get("package.json", b"{}"))
         before = set((upstream_manifest.get("optionalDependencies") or {}))
@@ -167,8 +205,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("name", help="package name as published")
     parser.add_argument("version", help="version as published")
     parser.add_argument("--registry", default=DEFAULT_REGISTRY)
+    parser.add_argument(
+        "--changed",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="a file the recipe deliberately rewrites (repeatable), e.g. the launcher a "
+        "same-version republish patches; it is still reported, just not a failure",
+    )
     parser.add_argument("--base", default=None, help="upstream tarball URL (default: npmjs)")
-    parser.add_argument("--shape", choices=("prebuild", "wrapper", "platform"), default="prebuild")
+    parser.add_argument(
+        "--shape",
+        choices=("prebuild", "wrapper", "platform", "payload"),
+        default="prebuild",
+    )
     parser.add_argument("--cpu", default=None, help="expected manifest cpu (platform shape)")
     parser.add_argument("--os", default=None, help="expected manifest os (platform shape)")
     parser.add_argument("--libc", default=None, help="expected manifest libc (platform shape)")
@@ -184,14 +234,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.shape == "wrapper" and not bindings:
         parser.error("--shape wrapper needs at least one --bindings entry")
 
-    base_url = args.base or f"https://registry.npmjs.org/{args.name}/-/{args.name}-{args.version}.tgz"
-    ours_url = f"{args.registry.rstrip('/')}/{args.name}/-/{args.name}-{args.version}.tgz"
+    # The tarball's *file* name drops the scope: a scoped package lives at
+    # <registry>/@scope/name/-/name-<version>.tgz, not .../-/@scope/name-<version>.tgz.
+    # That is the URL shape npm itself uses, so a scoped name needs no special case here
+    # beyond taking the last path segment for the file name.
+    file_stem = args.name.rsplit("/", 1)[-1]
+    base_url = (
+        args.base
+        or f"https://registry.npmjs.org/{args.name}/-/{file_stem}-{args.version}.tgz"
+    )
+    ours_url = f"{args.registry.rstrip('/')}/{args.name}/-/{file_stem}-{args.version}.tgz"
     ours = members(download(ours_url))
     base = members(download(base_url))
 
     manifest = json.loads(ours.get("package.json", b"{}"))
     arch = {"cpu": args.cpu, "os": args.os, "libc": args.libc}
-    added, removed, problems = compare(ours, base, args.shape, bindings, arch)
+    added, removed, problems = compare(ours, base, args.shape, bindings, arch, args.changed)
     problems += check_identity(ours, args.name, args.version)
 
     print(f"=== {args.name}@{args.version} ({args.shape})")
@@ -209,6 +267,16 @@ def main(argv: list[str] | None = None) -> int:
         if added != expected:
             problems.append(f"added files are {added}, expected exactly {expected}")
         problems += check_prebuild(ours, args.name)
+    elif args.shape == "payload":
+        # Nothing extra to add: the ELF and layout checks for this shape live in compare()
+        # (they need every file, not just one binary named by main). Say what was found.
+        triples = {path.split("/")[1] for path in ours if path.startswith("vendor/")}
+        for triple in sorted(triples):
+            binaries = sorted(
+                path for path in ours
+                if path.startswith(f"vendor/{triple}/") and not path.endswith(".json")
+            )
+            print(f"  payload: {triple} ({len(binaries)} file(s): {', '.join(binaries)})")
     elif args.shape == "platform":
         # A platform package keeps its binary at the root of the tarball, under the
         # name its manifest.main names.
