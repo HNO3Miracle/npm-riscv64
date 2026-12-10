@@ -1,0 +1,31 @@
+#!/bin/bash
+# Lays out the two npm packages from the prebuilt archive that fetch unpacked into the
+# source root. Nothing is compiled here (see .stat).
+#
+#   out/bun-linux-riscv64/bin/bun         the binary
+#   out/bun-linux-riscv64/lib/libicu*.so  the ICU libraries it links (version 74)
+#   out/bun/install.js                    the overlay for upstream's bun wrapper tarball
+set -euo pipefail
+
+PLATFORM=out/bun-linux-riscv64
+WRAPPER=out/bun
+rm -rf out
+mkdir -p "$PLATFORM/bin" "$PLATFORM/lib" "$WRAPPER"
+
+test -f bun || { echo "ERROR: the archive has no bun binary at its root" >&2; exit 1; }
+install -m 0755 bun "$PLATFORM/bin/bun"
+cp -a lib/. "$PLATFORM/lib/"
+
+# The binary carries RPATH $ORIGIN/../lib:$ORIGIN/lib from its link (patchelf --set-rpath on it segfaults on hardware).
+
+# Refuse an archive that is not a riscv64 glibc executable.
+file "$PLATFORM/bin/bun" | grep -q "UCB RISC-V" || { echo "ERROR: bun is not a RISC-V executable" >&2; exit 1; }
+needed="$(LC_ALL=C readelf -d "$PLATFORM/bin/bun" | sed -n "s/.*Shared library: \[\(.*\)\]/\1/p")"
+printf "%s\n" "$needed"
+printf "%s\n" "$needed" | grep -qx "libc.so.6" || { echo "ERROR: not linked against glibc" >&2; exit 1; }
+
+# The wrapper directory holds only the overlay: the publish step copies it into upstream's tarball.
+# CI exports RECIPE_DIR to the test step only; the repository is mounted at /w in the build container.
+recipe_dir="${RECIPE_DIR:-/w/packages/bun/1.4.5}"
+cp "$recipe_dir/templates/install.js" "$WRAPPER/install.js"
+echo "[build] $(du -h "$PLATFORM/bin/bun" | cut -f1) bun, $(ls "$PLATFORM/lib" | wc -l) libraries"

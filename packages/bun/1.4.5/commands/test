@@ -1,0 +1,37 @@
+#!/bin/bash
+# Runs in the riscv64 container: the binary must start and run JavaScript on the target
+# CPU, with no LD_LIBRARY_PATH, from the layout a consumer installs.
+set -euo pipefail
+
+BUN=out/bun-linux-riscv64/bin/bun
+want="$(basename "${RECIPE_DIR:?RECIPE_DIR is not set}")"
+unset LD_LIBRARY_PATH
+
+got="$("$BUN" --version)"
+case "$want" in
+  *-canary.*) base="${want%%-canary.*}"; [[ "$got" == "$base"* ]] || { echo "ERROR: bun says $got, recipe is $want" >&2; exit 1; } ;;
+  *) [ "$got" = "$want" ] || { echo "ERROR: bun says $got, recipe is $want" >&2; exit 1; } ;;
+esac
+
+if ldd "$BUN" | grep -q "not found"; then
+  ldd "$BUN" >&2
+  echo "ERROR: the binary does not find its libraries from \$ORIGIN/../lib" >&2
+  exit 1
+fi
+
+[ "$("$BUN" -e "console.log([1,2,3].map(x => x * 2).join())")" = "2,4,6" ]
+[ "$("$BUN" -e "console.log(new Intl.NumberFormat(\"en\").format(1234567.5))")" = "1,234,567.5" ]
+[ "$("$BUN" -e "console.log(await new Response(Bun.spawn([process.execPath, \"-p\", \"40+2\"]).stdout).text())")" = "42" ]
+[ "$("$BUN" -e "console.log(require(\"node:zlib\").gunzipSync(require(\"node:zlib\").gzipSync(\"riscv\")).toString())")" = "riscv" ]
+
+# The wrapper: postinstall links bin/bun.exe to the platform package binary.
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/node_modules/@oven" "$tmp/node_modules/bun"
+cp -a out/bun-linux-riscv64 "$tmp/node_modules/@oven/bun-linux-riscv64"
+cp -a out/bun/. "$tmp/node_modules/bun/"
+mkdir -p "$tmp/node_modules/bun/bin"
+for f in bun.exe bunx.exe; do printf "#!/bin/sh\nexit 1\n" > "$tmp/node_modules/bun/bin/$f"; done
+(cd "$tmp/node_modules/bun" && node install.js)
+[ "$("$tmp/node_modules/bun/bin/bun.exe" --version)" = "$got" ]
+rm -rf "$tmp"
+echo "[test] ok: bun $got"
