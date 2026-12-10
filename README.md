@@ -209,9 +209,12 @@ then proceeds. A private package does not: the pull fails with a bare `unauthori
 which reads like a wrong tag and is not one. Three ways out, in the order to try them:
 
 * **make the package public.** Public container packages allow anonymous pulls, so
-  nothing else is needed. An organization owner can refuse this - the package setting
-  then says public visibility is unavailable for the organization, and only an owner can
-  change that policy.
+  nothing else is needed, and the "change visibility" control can be unavailable even to
+  an organization owner for a reason that has nothing to do with policy: a package that
+  **inherits permissions from a linked repository** keeps its access control in the
+  repository's hands, and the package setting is locked until that inheritance is
+  removed (package settings -> *Remove inherited permissions*, then Danger zone ->
+  *Change visibility*). A package made public cannot be made private again.
 * **link the package to this repository and select the inheritance** (organization
   Packages tab -> the package -> *Connect repository* -> then, in package settings,
   choose to inherit the repository's permissions). Workflows in the linked repository
