@@ -203,6 +203,24 @@ test image which libc it provides and fails the job when the answer is not this 
 variant, before anything is built. Neither image is built on every run: build them
 once, publish them, and let CI pull them.
 
+**Visibility matters more than the pull command.** A public package pulls anonymously,
+and `build.yml` does exactly that when no `GHCR_TOKEN` is set - the log says so, then
+proceeds. A private package does not: the pull fails with a bare `unauthorized`, which
+reads like a wrong tag and is not one. Two things follow:
+
+* if the packages are private, add a token with `read:packages` as the `GHCR_TOKEN`
+  secret **in the repository that runs the workflow**. A fork's own `GITHUB_TOKEN` cannot
+  read packages in the owner's namespace, so a fork needs a PAT; running inside the
+  owning organization can use `${{ secrets.GITHUB_TOKEN }}` with `permissions: packages:
+  read` instead.
+* the username in `docker login` does not have to match the token's owner: GHCR
+  authorizes the credential, not the name. Measured, so nobody has to guess: a token
+  issued for one account pulls fine when `docker login` is told another username.
+
+Building the images is a manual run of `toolchain-image.yml` (or a local
+`docker build` + push). The workflow needs `packages: write` to push, so a fork that only
+holds a `read:packages` token can pull the images but not refresh them.
+
 ```bash
 # local builds (the riscv64 one needs qemu binfmt, or docker buildx --platform)
 docker build --platform linux/riscv64 \

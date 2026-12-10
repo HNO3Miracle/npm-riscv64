@@ -191,9 +191,17 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${GHCR_TOKEN:-}" ]; then
-            echo "no GHCR_TOKEN secret set: pulling anonymously (public images work)"
+            # Say what this actually means, because the failure it leads to is a plain
+            # "unauthorized" on the pull and looks like a wrong tag: anonymous pulls
+            # work only if the toolchain packages are public.
+            echo "no GHCR_TOKEN secret set: pulling anonymously"
+            echo "  this works only when the toolchain packages are public; if they are"
+            echo "  private, add a token with read:packages as the GHCR_TOKEN secret"
+            echo "  (a fork's GITHUB_TOKEN cannot read packages in the owner's namespace)"
             exit 0
           fi
+          # GHCR answers a bulk pull with the credential as a whole - the username is not
+          # checked against the token's owner - so any name works here; the token decides.
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Pull toolchain images
