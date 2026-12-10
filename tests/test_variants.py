@@ -389,9 +389,19 @@ class ExpansionTests(unittest.TestCase):
             declared.setdefault(f"{target.pkg}@{target.ver}", set()).add(target.variant)
         self.assertTrue(all(variants for variants in declared.values()), declared)
         # Every recipe must at least keep the ABI it was built for before variants
-        # existed - losing glibc would silently unpublish working support.
+        # existed - losing glibc would silently unpublish working support. A recipe may
+        # stop *building* glibc only if it covers it with a single static build (CX9),
+        # which is a different way of keeping the support rather than dropping it.
+        covered: dict[str, set[str]] = {}
+        for target in targets:
+            covered.setdefault(f"{target.pkg}@{target.ver}", set()).update(
+                rl.covers_of(rl.load_stat(target))
+            )
         for ident, variants in declared.items():
-            self.assertIn("glibc", variants, f"{ident} no longer builds for glibc")
+            self.assertTrue(
+                "glibc" in variants or "glibc" in covered.get(ident, set()),
+                f"{ident} neither builds nor covers glibc",
+            )
 
 
 if __name__ == "__main__":

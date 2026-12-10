@@ -1,0 +1,68 @@
+#!/bin/bash
+# Two sources, and only one of them is built:
+#
+#   1. the Rust workspace at the release tag - this is what gets rebuilt;
+#   2. the published JS wrapper, which cannot be rebuilt on riscv64 (its bundle is
+#      produced by upstream's own toolchain for six platforms, none of them riscv64).
+#      It is pinned by digest and republished with a two-line launcher patch that
+#      teaches it what riscv64 is (patches/0001-launcher-riscv64.patch).
+#
+# The wrapper comes from the *baseline* registry (upstream's own release), never from
+# the group: in a group, name@version would resolve to this project's own tarball - a
+# different file - and the only thing standing between that and a silently wrong
+# publish is the digest below.
+set -euo pipefail
+
+SRC_DIR="${SRC_DIR:-src}"
+TMP_DIR="${TMP_DIR:-.fetch-tmp}"
+UPSTREAM_REPO="https://github.com/openai/codex"
+UPSTREAM_REF="rust-v0.174.0"
+BASELINE="${RUYI_NPM_BASELINE:?RUYI_NPM_BASELINE is not set; the wrapper is fetched from upstream}"
+WRAPPER_URL="${BASELINE%/}/@openai/codex/-/codex-0.174.0.tgz"
+# sha512 of the tarball upstream published for 0.174.0, in SRI form.
+WRAPPER_INTEGRITY="lPOTUPn9688OtXstkfYbllzTrvOjdQQO5n6Z9k6+H6R4G8Yn6ZIJULBlDoDCEmZkQkRhJB0eohT2i7PjjYjxTQ=="
+
+echo "[fetch] route upstream: $UPSTREAM_REPO@$UPSTREAM_REF"
+rm -rf "$SRC_DIR"
+if ! git clone --quiet --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" "$SRC_DIR" 2>/dev/null; then
+  echo "  [fetch] shallow clone of '$UPSTREAM_REF' failed, retrying with a full clone" >&2
+  rm -rf "$SRC_DIR"
+  git clone --quiet "$UPSTREAM_REPO" "$SRC_DIR" || exit 1
+  git -C "$SRC_DIR" checkout --quiet "$UPSTREAM_REF" || exit 1
+fi
+test -f "$SRC_DIR/codex-rs/Cargo.toml" || {
+  echo "ERROR: the checkout has no codex-rs/Cargo.toml" >&2
+  exit 1
+}
+
+echo "[fetch] route npm: $WRAPPER_URL"
+mkdir -p "$TMP_DIR"
+curl -sSfL -o "$TMP_DIR/codex-0.174.0.tgz" "$WRAPPER_URL"
+# `npm pack` prints integrity as base64 of the sha512, which is what the helper below
+# checks against the SRI string above.
+node -e '
+const { createHash } = require("crypto");
+const { readFileSync } = require("fs");
+const digest = createHash("sha512").update(readFileSync(process.argv[1])).digest("base64");
+if (digest !== process.argv[2]) {
+  console.error("ERROR: wrapper tarball integrity mismatch: got sha512-" + digest);
+  process.exit(1);
+}
+console.log("[fetch] wrapper tarball verified (sha512-" + digest.slice(0, 16) + "...)");
+' "$TMP_DIR/codex-0.174.0.tgz" "$WRAPPER_INTEGRITY"
+
+# Inside the source tree, so the publish directory and every artifact path stay relative
+# to one root: the publish step packs out/wrapper wholesale.
+rm -rf "$SRC_DIR/out/wrapper"
+mkdir -p "$SRC_DIR/out/wrapper"
+tar xzf "$TMP_DIR/codex-0.174.0.tgz" -C "$SRC_DIR/out/wrapper" --strip-components=1
+test -f "$SRC_DIR/out/wrapper/bin/codex.js" || {
+  echo "ERROR: the wrapper tarball has no bin/codex.js" >&2
+  exit 1
+}
+test -f "$SRC_DIR/out/wrapper/package.json" || {
+  echo "ERROR: the wrapper tarball has no package.json" >&2
+  exit 1
+}
+
+echo "[fetch] rust sources at $SRC_DIR, js wrapper at $SRC_DIR/out/wrapper"

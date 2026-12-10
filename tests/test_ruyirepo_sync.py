@@ -793,6 +793,10 @@ class GoldenTests(unittest.TestCase):
     def test_the_real_recipes_match_their_snapshot(self):
         lookup = FixedLookup(
             {
+                # Same fixture as tests/regen_ruyirepo_golden.py: the snapshot covers the
+                # row codex will publish, so a change to the single-build/two-libc row
+                # shows up in review before it ships.
+                "@openai/codex": ["0.174.0"],
                 "bufferutil": ["4.2.0"],
                 "rolldown": ["1.3.3"],
                 "utf-8-validate": ["6.0.6"],
@@ -812,17 +816,22 @@ class GoldenTests(unittest.TestCase):
             "npm.md drifted from the snapshot; regenerate deliberately (tests/regen_ruyirepo_golden.py)",
         )
 
-    def test_the_snapshot_lists_the_three_real_packages(self):
+    def test_the_snapshot_lists_the_real_packages(self):
         doc = json.loads((GOLDEN / "npm.json").read_text(encoding="utf-8"))
         names = [row["name"] for row in doc["supportedSoftware"]["riscv64"]]
-        self.assertEqual(names, ["bufferutil", "rolldown", "utf-8-validate"])
+        self.assertEqual(names, ["@openai/codex", "bufferutil", "rolldown", "utf-8-validate"])
         for row in doc["supportedSoftware"]["riscv64"]:
             # An array even for one ABI: a row is "the ABIs this version covers", and a
             # consumer reading it must not have to branch on string vs list (A17).
             self.assertIsInstance(row["arch"], list)
             self.assertEqual(row["arch"][0], "riscv64_glibc")
             self.assertTrue(row["base"].startswith("https://registry.npmjs.org/"))
-            self.assertTrue(row["patch"].startswith("https://raw.githubusercontent.com/"))
+            # A recipe without an upstream increment has nothing to link, and says so with
+            # a dash rather than an empty cell a reader would mistake for a missing value.
+            self.assertTrue(
+                row["patch"] == "-" or row["patch"].startswith("https://raw.githubusercontent.com/"),
+                row["patch"],
+            )
 
 
 # --------------------------------------------------------------------------
@@ -1430,7 +1439,9 @@ class CliTests(unittest.TestCase):
             self.assertTrue((out / "npm.json").is_file())
             self.assertTrue((out / "npm.md").is_file())
             report = json.loads((out / "report.json").read_text(encoding="utf-8"))
-            self.assertEqual(report["riscv64_rows"], 3)
+            # One row per recipe; the count is asserted rather than inferred so a recipe
+            # that silently stops producing rows is caught here.
+            self.assertEqual(report["riscv64_rows"], 4)
             self.assertEqual(report["registry"], None)
 
     def test_a_run_that_would_publish_nothing_refuses_instead(self):

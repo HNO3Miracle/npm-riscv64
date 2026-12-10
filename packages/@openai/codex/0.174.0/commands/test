@@ -1,0 +1,137 @@
+#!/bin/bash
+# Assert the payload is what it claims to be, on the CPU it claims to run on.
+#
+# Two things here are not checklists but the point of the recipe:
+#
+#   * the binary must be static (no PT_INTERP, no NEEDED). That is what makes one build
+#     cover both riscv64 userspaces, and scripts/assert_coverage.py gates the same claim
+#     at publish time);
+#   * one real turn against a local fake Responses server proves the binary starts,
+#     reads its configuration, sends a request, streams a response and exits - without
+#     OpenAI and without a network. `--version` alone would pass on a binary that cannot
+#     talk to anything.
+set -euo pipefail
+
+TARGET="riscv64gc-unknown-linux-musl"
+VENDOR="out/platform-riscv64/vendor/$TARGET"
+RECIPE_DIR="${RECIPE_DIR:?RECIPE_DIR is not set}"
+PORT="${FAKE_RESPONSES_PORT:-8931}"
+MARKER="offline-ok"
+
+# Which claim this run proves: the ABI this job built, or the other userspace the
+# artifact also runs on (CX9). The framework sets RISCV_TEST_LIBC for the second one.
+PROVING="${RISCV_TEST_LIBC:-${RISCV_VARIANT:-musl}}"
+echo "[test] proving the ${PROVING} claim for an artifact built for ${RISCV_VARIANT:-musl}"
+
+echo "[test] shape"
+file "$VENDOR/bin/codex"
+readelf -h "$VENDOR/bin/codex" | grep -q "RISC-V" || {
+  echo "ERROR: bin/codex is not a RISC-V object" >&2
+  exit 1
+}
+if readelf -l "$VENDOR/bin/codex" | grep -q "INTERP"; then
+  echo "ERROR: bin/codex has a PT_INTERP, so it is not static" >&2
+  readelf -l "$VENDOR/bin/codex" | head -20 >&2
+  exit 1
+fi
+if readelf -d "$VENDOR/bin/codex" 2>/dev/null | grep -q "NEEDED"; then
+  echo "ERROR: bin/codex names a shared library" >&2
+  readelf -d "$VENDOR/bin/codex" | head -20 >&2
+  exit 1
+fi
+
+echo "[test] metadata"
+node -e '
+const fs = require("fs");
+const meta = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+const expected = {
+  layoutVersion: 1,
+  version: "0.174.0",
+  target: "riscv64gc-unknown-linux-musl",
+  variant: "codex",
+  entrypoint: "bin/codex",
+  resourcesDir: "codex-resources",
+  pathDir: "codex-path",
+};
+for (const [key, value] of Object.entries(expected)) {
+  if (JSON.stringify(meta[key]) !== JSON.stringify(value)) {
+    console.error(`ERROR: codex-package.json ${key} is ${JSON.stringify(meta[key])}, expected ${JSON.stringify(value)}`);
+    process.exit(1);
+  }
+}
+console.log("[test] codex-package.json matches the payload layout");
+' "$VENDOR/codex-package.json"
+
+echo "[test] bundled tools"
+"$VENDOR/bin/codex" --version | tee /tmp/codex-version.txt
+grep -qx "codex-cli 0.174.0" /tmp/codex-version.txt || {
+  echo "ERROR: unexpected --version output" >&2
+  exit 1
+}
+"$VENDOR/codex-path/rg" --version | head -1
+"$VENDOR/codex-resources/bwrap" --version
+
+echo "[test] payload contents (Phase A: no voice, no code-mode-host)"
+unexpected="$(cd "$VENDOR" && find . -type f | sed 's|^\./||' | grep -v -E '^(bin/codex|codex-path/rg|codex-resources/bwrap|codex-package.json)$' || true)"
+if [ -n "$unexpected" ]; then
+  # Not fatal yet: Phase B adds voice, Phase C adds code-mode-host. Say what is there
+  # instead of pretending the set is exactly Phase A's.
+  echo "[test] note: extra payload files present:"; echo "$unexpected" | sed 's/^/  /'
+fi
+for absent in codex-resources/voice codex-path/codex-code-mode-host bin/codex-code-mode-host; do
+  if [ -e "$VENDOR/$absent" ]; then
+    echo "[test] note: $absent is present (later phase payload)"
+  fi
+done
+
+echo "[test] one offline turn against a local fake model server"
+WORKDIR="$(mktemp -d)"
+CODEX_HOME="$WORKDIR/home"
+mkdir -p "$CODEX_HOME"
+node "$RECIPE_DIR/tests/fake-responses.mjs" "$PORT" > "$WORKDIR/server.log" 2>&1 &
+SERVER_PID=$!
+cleanup() {
+  kill "$SERVER_PID" 2>/dev/null || true
+  rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
+for _ in $(seq 1 50); do
+  if node -e 'fetch(process.argv[1]).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' \
+      "http://127.0.0.1:$PORT/" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+
+cat > "$CODEX_HOME/config.toml" <<TOML
+model = "gpt-5"
+model_provider = "fake"
+
+[model_providers.fake]
+name = "Fake Local"
+base_url = "http://127.0.0.1:$PORT/v1"
+wire_api = "responses"
+env_key = "FAKE_API_KEY"
+TOML
+auth_json="$CODEX_HOME/auth.json"
+cat > "$auth_json" <<JSON
+{"OPENAI_API_KEY": "dummy"}
+JSON
+
+# HOME is set so nothing touches the host's ~/.codex, and the fake key keeps the CLI
+# from asking for a login it cannot perform offline.
+HOME="$WORKDIR" CODEX_HOME="$CODEX_HOME" FAKE_API_KEY=dummy \
+  "$VENDOR/bin/codex" exec --skip-git-repo-check "say hello" > "$WORKDIR/exec.log" 2>&1 || {
+    echo "ERROR: the offline turn failed; last lines:" >&2
+    tail -20 "$WORKDIR/exec.log" >&2
+    exit 1
+  }
+grep -q "$MARKER" "$WORKDIR/exec.log" || {
+  echo "ERROR: the model answer did not come back ($MARKER missing):" >&2
+  tail -30 "$WORKDIR/exec.log" >&2
+  exit 1
+}
+echo "[test] offline turn answered ($MARKER)"
+
+echo "[test] ${PROVING} claim verified on this host: $(uname -m), libc=$(ldd --version 2>/dev/null | head -1 || echo 'musl (no ldd)')"

@@ -1,0 +1,228 @@
+#!/bin/bash
+# Build the riscv64 payload: a statically linked musl `codex`, the `rg` it looks for on
+# its own PATH, and the `bwrap` it uses as a sandbox on Linux - then assemble the
+# vendor tree upstream's platform package ships.
+#
+# The order is correctness, not style, and every step below exists because the
+# previous obvious version failed (measured; see §2.4.2 of the plan):
+#
+#   1. pre-build the C dependencies for the target, because openssl-sys and libcap's
+#      pkg-config look for the *host's* libraries and fail with
+#      "pkg-config has not been configured to support cross-compilation";
+#   2. stub out v8: cargo resolves the whole workspace even for one binary, and that
+#      drags in rusty_v8 plus its chromium submodules (gigabytes) for a crate
+#      (code-mode-host) this payload does not ship;
+#   3. link with lld through the musl-gcc driver: the musl toolchain's binutils 2.37
+#      cannot link 3048 objects ("bfd_new_link_order failed"),
+#   4. force a static, non-PIE binary and strip at link time: rustc's musl target is
+#      not crt-static by default (the first "successful" build was dynamically linked),
+#      static-pie is impossible with this toolchain (its crt/libc are not PIC), and
+#      without `-C strip=symbols` the intermediate is 2.5 GB and a later `strip`
+#      runs out of memory;
+#   5. build bwrap *before* codex: codex verifies the bundled bwrap against a sha256
+#      baked in at compile time (CODEX_BWRAP_SHA256), so the digest has to exist first.
+set -euo pipefail
+
+TARGET="riscv64gc-unknown-linux-musl"
+TARGET_ENV="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
+VENDOR="out/platform-riscv64/vendor/$TARGET"
+DEPS="${CODEX_DEPS_DIR:-${HOME:-/tmp}/codex-deps}"
+JOBS="${JOBS:-$(nproc)}"
+ROOT="$PWD"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# --- 1. C dependencies for the target --------------------------------------------
+# Cached across builds in $HOME (the action gives every step a workspace HOME), because
+# both are cheap to rebuild and expensive to fetch twice.
+mkdir -p "$DEPS"
+if [ ! -f "$DEPS/prefix-openssl/lib/libssl.a" ]; then
+  echo "[build] cross-building OpenSSL for $TARGET into $DEPS/prefix-openssl"
+  cd "$DEPS"
+  curl -sSfL -o openssl.tar.gz \
+    https://github.com/openssl/openssl/releases/download/openssl-3.6.4/openssl-3.6.4.tar.gz
+  echo "9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef  openssl.tar.gz" \
+    | sha256sum -c - >/dev/null
+  tar xzf openssl.tar.gz
+  cd openssl-3.6.4
+  # linux64-riscv64 is what upstream's own musl script configures: the "linux64" is the
+  # host word in OpenSSL's naming, not the target ABI.
+  CC="/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc" \
+    perl ./Configure linux64-riscv64 --prefix="$DEPS/prefix-openssl" \
+      no-shared no-module no-tests no-comp no-zlib no-docs no-apps >/dev/null
+  make -j"$JOBS" build_libs >/dev/null
+  make install_dev >/dev/null
+  cd "$ROOT"
+  test -f "$DEPS/prefix-openssl/lib/libssl.a" || {
+    echo "ERROR: OpenSSL did not produce libssl.a for the musl target" >&2
+    exit 1
+  }
+fi
+if [ ! -f "$DEPS/prefix-libcap/lib/pkgconfig/libcap.pc" ]; then
+  echo "[build] cross-building libcap for $TARGET into $DEPS/prefix-libcap"
+  cd "$DEPS"
+  curl -sSfL -o libcap.tar.xz \
+    https://mirrors.edge.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.75.tar.xz
+  echo "de4e7e064c9ba451d5234dd46e897d7c71c96a9ebf9a0c445bc04f4742d83632  libcap.tar.xz" \
+    | sha256sum -c - >/dev/null
+  tar xzf libcap.tar.xz
+  # BUILD_CC has to point at the host compiler: the library's own build runs a small
+  # helper (_makenames) to generate cap_names.h, and a riscv64 helper cannot run here.
+  # Without it the build produces an empty header and fails with "__CAP_BITS undeclared".
+  make -C libcap-2.75/libcap -j"$JOBS" \
+    BUILD_CC=gcc \
+    CC=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc \
+    AR=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-ar \
+    RANLIB=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-ranlib \
+    libcap.a >/dev/null
+  mkdir -p "$DEPS/prefix-libcap/lib" "$DEPS/prefix-libcap/include/sys" "$DEPS/prefix-libcap/lib/pkgconfig"
+  cp libcap-2.75/libcap/libcap.a "$DEPS/prefix-libcap/lib/"
+  cp libcap-2.75/libcap/include/uapi/linux/capability.h "$DEPS/prefix-libcap/include/"
+  for header in libcap.h capability.h; do
+    [ -f "libcap-2.75/libcap/include/sys/$header" ] &&
+      cp "libcap-2.75/libcap/include/sys/$header" "$DEPS/prefix-libcap/include/sys/"
+  done
+  cat > "$DEPS/prefix-libcap/lib/pkgconfig/libcap.pc" <<PC
+prefix=$DEPS/prefix-libcap
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+Name: libcap
+Description: POSIX capabilities library
+Version: 2.75
+Libs: -L\${libdir} -lcap
+Cflags: -I\${includedir}
+PC
+  cd "$ROOT"
+fi
+
+# --- 2. stub out v8 -------------------------------------------------------------
+# Only code-mode-host/code-mode-runtime use v8, and this payload does not ship them,
+# but cargo still resolves the whole workspace graph before it knows that.
+STUB_DIR="codex-rs/v8-stub"
+mkdir -p "$STUB_DIR/src"
+cat > "$STUB_DIR/Cargo.toml" <<'TOML'
+[package]
+name = "v8"
+version = "152.2.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+v8_enable_sandbox = []
+TOML
+cat > "$STUB_DIR/src/lib.rs" <<'RS'
+//! Stub of the v8 crate, present only so cargo does not have to fetch rusty_v8 (and its
+//! chromium submodules) for a binary this recipe does not build. Nothing links against
+//! it; a workspace member that did would fail loudly here rather than silently.
+RS
+if ! grep -q 'openai-oss-forks/rusty_v8' codex-rs/Cargo.toml; then
+  {
+    echo ''
+    echo '# Added by the riscv64 recipe: v8 is needed only by crates this payload does not'
+    echo '# build, and cloning rusty_v8 + chromium submodules for the whole workspace is'
+    echo '# gigabytes of download for nothing (see commands/build).'
+    echo '[patch."https://github.com/openai-oss-forks/rusty_v8"]'
+    echo 'v8 = { path = "v8-stub" }'
+  } >> codex-rs/Cargo.toml
+fi
+
+# --- 3./4. linker and codegen ----------------------------------------------------
+# A wrapper around musl-gcc, because gcc supplies the -static/crt/libc wiring rustc
+# expects while lld does the actual link.
+cat > "$WORK/lld-wrap.sh" <<WRAP
+#!/bin/bash
+exec /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc "\$@" -fuse-ld=lld
+WRAP
+chmod +x "$WORK/lld-wrap.sh"
+
+LRISCV_BIN="/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$WORK/lld-wrap.sh"
+export "CC_riscv64gc_unknown_linux_musl=${LRISCV_BIN}-gcc"
+export "CXX_riscv64gc_unknown_linux_musl=${LRISCV_BIN}-g++"
+export "AR_riscv64gc_unknown_linux_musl=${LRISCV_BIN}-ar"
+export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static -C strip=symbols"
+export AWS_LC_SYS_NO_JITTER_ENTROPY=1
+export PKG_CONFIG_ALLOW_CROSS=1
+export PKG_CONFIG_PATH="$DEPS/prefix-libcap/lib/pkgconfig"
+export "${TARGET_ENV}_OPENSSL_DIR=$DEPS/prefix-openssl"
+export "${TARGET_ENV}_OPENSSL_NO_VENDOR=1"
+export "${TARGET_ENV}_OPENSSL_STATIC=1"
+export STABLE_GIT_COMMIT="2d42293d1d32079068f1e4ed8aa70fdbf146ec01"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+
+mkdir -p "$VENDOR/bin" "$VENDOR/codex-path" "$VENDOR/codex-resources"
+
+# --- 5a. bwrap (its digest is compiled into codex) -------------------------------
+echo "[build] bwrap"
+cargo build --release --target "$TARGET" -p bwrap --bin bwrap
+cp "target/$TARGET/release/bwrap" "$VENDOR/codex-resources/bwrap"
+chmod 0755 "$VENDOR/codex-resources/bwrap"
+/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-strip \
+  --strip-debug --strip-unneeded "$VENDOR/codex-resources/bwrap"
+CODEX_BWRAP_SHA256="$(sha256sum "$VENDOR/codex-resources/bwrap" | cut -d' ' -f1)"
+export CODEX_BWRAP_SHA256
+echo "[build] bundled bwrap sha256: $CODEX_BWRAP_SHA256"
+
+# --- 5b. codex -------------------------------------------------------------------
+echo "[build] codex-cli --bin codex (this is the long step: ~1000 crates)"
+cargo build --release --target "$TARGET" -p codex-cli --bin codex
+cp "target/$TARGET/release/codex" "$VENDOR/bin/codex"
+chmod 0755 "$VENDOR/bin/codex"
+
+# --- 5c. ripgrep ----------------------------------------------------------------
+# codex looks for `rg` on its own PATH (codex-path), never on the host's: a host rg
+# may not exist, and a stale one changes behaviour silently.
+echo "[build] ripgrep 16.0.0 (static, for the same target)"
+cargo install ripgrep --version 16.0.0 --locked --target "$TARGET" \
+  --root "$WORK/rgroot" --no-default-features --features 'simd'
+cp "$WORK/rgroot/bin/rg" "$VENDOR/codex-path/rg"
+chmod 0755 "$VENDOR/codex-path/rg"
+
+# --- 6. metadata upstream's launcher reads --------------------------------------
+cat > "$VENDOR/codex-package.json" <<JSON
+{
+  "layoutVersion": 1,
+  "version": "0.174.0",
+  "target": "$TARGET",
+  "variant": "codex",
+  "entrypoint": "bin/codex",
+  "resourcesDir": "codex-resources",
+  "pathDir": "codex-path"
+}
+JSON
+cp "$VENDOR/codex-package.json" "out/platform-riscv64/codex-package.json"
+
+# --- 7. assertions --------------------------------------------------------------
+file "$VENDOR/bin/codex" | grep -q "UCB RISC-V" || {
+  echo "ERROR: bin/codex is not a RISC-V object" >&2
+  file "$VENDOR/bin/codex" >&2
+  exit 1
+}
+if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -l "$VENDOR/bin/codex" \
+    | grep -q "INTERP"; then
+  echo "ERROR: bin/codex has a PT_INTERP; a static build must not need a loader" >&2
+  exit 1
+fi
+if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -d "$VENDOR/bin/codex" 2>/dev/null \
+    | grep -q "NEEDED"; then
+  echo "ERROR: bin/codex names a shared library; it would not run on a host without it" >&2
+  exit 1
+fi
+for tool in codex-path/rg codex-resources/bwrap; do
+  file "$VENDOR/$tool" | grep -q "UCB RISC-V" || {
+    echo "ERROR: $tool is not a RISC-V object" >&2
+    exit 1
+  }
+  # Static as well: these are shipped to run on either riscv64 userspace.
+  if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -l "$VENDOR/$tool" \
+      | grep -q "INTERP"; then
+    echo "ERROR: $tool has a PT_INTERP; the payload would depend on the host loader" >&2
+    exit 1
+  fi
+done
+for tool in bin/codex codex-path/rg codex-resources/bwrap; do
+  size=$(stat -c%s "$VENDOR/$tool")
+  echo "[build] $tool: $size bytes"
+done
+echo "[build] payload assembled at out/platform-riscv64"

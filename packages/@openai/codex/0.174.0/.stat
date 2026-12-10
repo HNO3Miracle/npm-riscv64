@@ -1,0 +1,92 @@
+# Metadata for codex 0.174.0 (see docs/recipe-spec.md and .dsh/codex配方计划-2026-12-04.md).
+#
+# Upstream ships one JS wrapper ("@openai/codex") plus one platform payload per target,
+# and the payloads are *versions* of the same package: "@openai/codex@0.174.0-linux-x64",
+# "@openai/codex@0.174.0-linux-arm64", ... The wrapper lists each of them as an
+# optionalDependency through an npm: alias, so npm installs exactly the one whose
+# os/cpu match. This recipe mirrors that layout instead of inventing a package name of
+# its own: a consumer who installs @openai/codex from a registry carrying this recipe
+# gets the riscv64 payload without anything being renamed.
+#
+# One build, two userspaces (CX1/CX9): the payload is a *statically linked* musl binary,
+# so it runs on a glibc riscv64 host as well. That is what `covers` says, and
+# scripts/assert_coverage.py refuses to let a dynamically linked artifact carry the
+# second label - the claim is checked against the bytes, not against the YAML.
+upstream:
+  repo: https://github.com/openai/codex
+  ref: rust-v0.174.0
+
+# Cross-compiled on amd64 (the self-contained musl toolchain lives there) and tested on
+# riscv64, exactly like rolldown: compiling 1000+ crates inside qemu does not finish in
+# any reasonable time.
+toolchain: cross
+
+# The build axis: a musl static build. A glibc build would be a second artifact with
+# nothing to add - the static one already runs there.
+variants: [musl]
+# The runtime axis: both riscv64 userspaces. glibc is covered by running the same
+# binary there in the coverage test step, not by building a second payload.
+covers: [glibc, musl]
+
+artifacts:
+  musl: out/platform-riscv64/vendor/**
+
+npm_publish:
+  # The platform payload. Its version is the recipe version plus its own tag, and it must
+  # never be published as `latest` (CX4): latest belongs to the JS wrapper, and pointing
+  # it at a payload with no JS entry point breaks every consumer of the name.
+  #
+  # `libc` is deliberately absent: the binary is static, and a `libc` field would make
+  # npm refuse to install it on a glibc host - the exact thing covers promises.
+  - role: binding
+    name: "@openai/codex"
+    version: 0.174.0-linux-riscv64
+    tag: linux-riscv64
+    dir: out/platform-riscv64
+    os: linux
+    cpu: riscv64
+    engines:
+      node: ">=16"
+    # Upstream's manifest shape field for field (templates/platform-package.json):
+    # name, version, license, os, cpu, files: [vendor], repository, engines.
+    manifest_shape: template
+    manifest_template: templates/platform-package.json
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  # The wrapper: upstream's own tarball, plus one aliased optionalDependency and a
+  # two-line launcher patch that teaches it what riscv64 is (patches/0001-*.patch).
+  # The version stays 0.174.0 so `npm i @openai/codex` resolves to this repo's build.
+  - role: main
+    name: "@openai/codex"
+    version: 0.174.0
+    dir: out/wrapper
+    engines:
+      node: ">=16"
+    # The upstream manifest is published as it is: name, version, bin, files, engines and
+    # upstream's six platform aliases all stay untouched, and publishConfig.registry
+    # follows the recipe.
+    manifest_shape: upstream
+    # The riscv64 payload joins upstream's own aliases, pointing at this recipe's version
+    # of the package (CX10). The alias name is one npm never resolves from a registry;
+    # the spec is what directs it, so the alias has to name the published pair rather
+    # than a package of its own.
+    optional_dependencies:
+      - "@openai/codex-linux-riscv64"
+    optional_dependency_specs:
+      - name: "@openai/codex-linux-riscv64"
+        spec: "npm:@openai/codex@0.174.0-linux-riscv64"
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+# Hardware verification (D41): where a run on real riscv64 silicon installs from. The
+# only real riscv64 machine available is glibc (Q7), so that is what a hardware run
+# verifies; the musl half of `covers` is proven by the emulated test step and reported
+# as not hardware-verified rather than counted as a pass.
+physical:
+  registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  auth: none
+  source: registry
+  variants: [glibc]

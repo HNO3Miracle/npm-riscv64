@@ -255,7 +255,7 @@ runs:
     #
     # This step exists only when covers names an ABI this job did not build, so a recipe
     # that does not declare the field renders exactly as before.
-    - name: test (covered ABI: {{extra.abi}})
+    - name: "test (covered ABI: {{extra.abi}})"
       if: inputs.publish_only != 'true'
       shell: bash
       run: |

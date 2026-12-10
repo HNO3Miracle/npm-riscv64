@@ -3,6 +3,16 @@
   "supportedSoftware": {
     "riscv64": [
       {
+        "name": "@openai/codex",
+        "version": "0.174.0",
+        "arch": [
+          "riscv64_glibc",
+          "riscv64_musl"
+        ],
+        "base": "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0.tgz",
+        "patch": "-"
+      },
+      {
         "name": "bufferutil",
         "version": "4.2.0",
         "arch": [
