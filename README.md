@@ -236,6 +236,31 @@ Two details that cost the most time, both measured rather than assumed:
   `docker login` fails, so a stale secret cannot turn a pullable image into
   `unauthorized`.
 
+### Pull requests from forks cannot use a secret at all
+
+GitHub docs: *"With the exception of `GITHUB_TOKEN`, secrets are not passed to the runner
+when a workflow is triggered from a forked repository."* That sentence covers **both**
+repositories, so a `GHCR_TOKEN` contributes nothing to a pull request run - not the one in
+the fork's settings, and not the one in this repository's. The consequences are worth
+stating, because the obvious fix is the wrong one:
+
+| secret lives in | helps a push/dispatch run in that repository | helps this repository's PR run |
+| --- | --- | --- |
+| the fork | yes - and only a PAT can be used there, a fork's `GITHUB_TOKEN` cannot read this namespace | no |
+| this repository | yes | no |
+
+So an outside contributor's pull request runs with an anonymous pull. To make that
+request green without asking them to change anything, the images have to be pullable
+without a credential (public), or the workflow they forked has to name a public image
+(`RISCV_IMAGE` as a repository variable, or a literal once they sync the branch). The
+workflow says this out loud when it detects the combination (no credential + `fork` head),
+and it must not be "fixed" with `pull_request_target`: that runs untrusted pull request
+code with this repository's secrets, which is the classic way to leak them.
+
+A reviewer who needs evidence for a fork pull request can run the same thing locally
+(`scripts/render.py` + the rendered action, see *Verifying a recipe* above); the toolchain
+images are build environment, not the substance under review.
+
 Building the images is a manual run of `toolchain-image.yml` (or a local
 `docker build` + push). The workflow needs `packages: write` to push, so a fork that only
 holds a `read:packages` token can pull the images but not refresh them.
