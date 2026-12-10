@@ -13,8 +13,8 @@
 #   @oven/bun-linux-riscv64  the binary (bin/bun) and the ICU libraries it links
 #   bun                      the wrapper whose postinstall moves that binary to bin/bun.exe
 source:
-  url: https://github.com/HNO3Miracle/bun-riscv64/releases/download/v1.4.5/bun-linux-riscv64-1.4.5.tar.gz
-  sha256: "c0c998453ffd67f2bf2ff4776f951e9e37ca94bc59a84d9feb02c6eafe581f09"
+  url: https://github.com/HNO3Miracle/bun-riscv64/releases/download/v1.4.5/bun-linux-riscv64-1.4.5-r2.tar.gz
+  sha256: "1b6c2261e0584776aa6f01d9682f247cbe199da9fbc28b5b98c09cc81c588f21"
 
 toolchain: native
 variants: [glibc]
@@ -60,3 +60,11 @@ npm_publish:
     registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
     token_env: NODE_AUTH_TOKEN
     auth: basic
+
+# The published packages are installed from the group registry and run on real riscv64
+# (commands/verify). The publish job renders this for every recipe.
+physical:
+  registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  auth: none
+  source: registry
+  variants: [glibc]
