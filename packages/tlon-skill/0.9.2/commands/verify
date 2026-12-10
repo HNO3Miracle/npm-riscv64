@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Proves that the published tlon CLI installs and runs on real riscv64 hardware: the
+# wrapper's bin has to resolve the riscv64 platform package and start the executable in it,
+# with no LD_LIBRARY_PATH.
+set -euo pipefail
+
+consumer="${PHYSICAL_CONSUMER:?physical.sh sets PHYSICAL_CONSUMER}"
+tlon="$consumer/node_modules/.bin/tlon"
+platform="$consumer/node_modules/@tloncorp/tlon-skill-linux-riscv64/tlon"
+unset LD_LIBRARY_PATH
+
+physical_elf "$platform" || exit 14
+physical_fact binding "$platform"
+
+if ! got="$("$tlon" --version 2>&1)" || [ "$got" != "$PHYSICAL_VER" ]; then
+  physical_check version fail "expected '$PHYSICAL_VER', got '$got'"
+  exit 14
+fi
+physical_check version ok "$got"
+
+help="$("$tlon" --help 2>&1)" || { physical_check help fail "$help"; exit 14; }
+case "$help" in
+  *Usage:*) physical_check help ok "--help prints usage" ;;
+  *) physical_check help fail "$help"; exit 14 ;;
+esac

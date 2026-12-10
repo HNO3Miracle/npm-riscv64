@@ -1,0 +1,28 @@
+{
+  "name": "{{name}}",
+  "version": "{{version}}",
+  "description": "Tlon skill binary for Linux riscv64",
+  "os": ["{{os}}"],
+  "cpu": ["{{cpu}}"],
+  "bin": {
+    "tlon": "tlon"
+  },
+  "files": [
+    "tlon",
+    "lib/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tloncorp/tlon-apps.git",
+    "directory": "packages/tlon-skill/npm/linux-riscv64"
+  },
+  "bugs": {
+    "url": "https://github.com/tloncorp/tlon-apps/issues"
+  },
+  "homepage": "https://github.com/tloncorp/tlon-apps#readme",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "{{registry}}"
+  }
+}

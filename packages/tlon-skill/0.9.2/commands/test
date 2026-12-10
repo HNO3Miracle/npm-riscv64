@@ -1,0 +1,47 @@
+#!/bin/bash
+# Runs in the riscv64 container: the executable has to start on the target CPU, with no LD_LIBRARY_PATH, from the
+# layout a consumer installs, and upstream's wrapper has to find it. The three CLI checks are the ones upstream's own
+# release smoke runs (scripts/release-binary-smoke.ts) against its binaries.
+set -euo pipefail
+
+TLON=out/tlon-skill-linux-riscv64/tlon
+want="$(basename "${RECIPE_DIR:?RECIPE_DIR is not set}")"
+unset LD_LIBRARY_PATH
+
+if ldd "$TLON" | grep -q "not found"; then
+  ldd "$TLON" >&2
+  echo "ERROR: the executable does not find its libraries from \$ORIGIN/lib" >&2
+  exit 1
+fi
+
+cd "$(mktemp -d)"
+export HOME="$PWD"
+T="$OLDPWD/$TLON"
+
+# Output is captured before it is inspected: `grep -q` closes the pipe early and, under pipefail, would turn the
+# writer's SIGPIPE into a failure.
+check() { # <label> <stdout substring> <args...>
+  local label=$1 want_out=$2 out
+  shift 2
+  out="$("$T" "$@" 2>"$PWD/err")" || { echo "ERROR: tlon $* exited non-zero" >&2; exit 1; }
+  [ ! -s "$PWD/err" ] || { echo "ERROR: tlon $* wrote to stderr" >&2; exit 1; }
+  case "$out" in *"$want_out"*) ;; *) echo "ERROR: tlon $* did not print '$want_out'" >&2; exit 1 ;; esac
+}
+[ "$("$T" --version 2>"$PWD/err")" = "$want" ] && [ ! -s "$PWD/err" ] || { echo "ERROR: --version is not $want" >&2; exit 1; }
+check help "Usage:" --help
+check activity "Usage: tlon activity" activity --help
+cd "$OLDPWD"
+
+# The wrapper: bin/tlon.js resolves @tloncorp/tlon-skill-linux-riscv64 by its package.json and spawns `tlon` from it.
+tmp="$(mktemp -d)"
+nm="$tmp/node_modules/@tloncorp"
+mkdir -p "$nm/tlon-skill" "$nm/tlon-skill-linux-riscv64"
+cp -a out/tlon-skill/. "$nm/tlon-skill/"
+echo '{"name":"@tloncorp/tlon-skill","version":"'"$want"'","type":"module"}' > "$nm/tlon-skill/package.json"
+cp -a out/tlon-skill-linux-riscv64/. "$nm/tlon-skill-linux-riscv64/"
+echo '{"name":"@tloncorp/tlon-skill-linux-riscv64","version":"'"$want"'"}' > "$nm/tlon-skill-linux-riscv64/package.json"
+post="$(node "$nm/tlon-skill/scripts/postinstall.js")"
+case "$post" in *"Binary ready"*) ;; *) echo "ERROR: postinstall did not find the binary: $post" >&2; exit 1 ;; esac
+[ "$(HOME="$tmp" node "$nm/tlon-skill/bin/tlon.js" --version)" = "$want" ]
+rm -rf "$tmp"
+echo "[test] ok: tlon $want"

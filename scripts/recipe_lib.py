@@ -738,7 +738,8 @@ def _validate_base(where: str, name: str, version: str, base) -> list[str]:
     if not url:
         problems.append(f"{where}.base.url is required")
     else:
-        expected = f"{name}-{version}.tgz"
+        # npm names a scoped package's tarball by its unscoped part: @scope/pkg/-/pkg-1.0.0.tgz
+        expected = f"{name.rsplit('/', 1)[-1]}-{version}.tgz"
         if not url.endswith(expected):
             problems.append(
                 f"{where}.base.url must end with '{expected}': the base is the upstream "

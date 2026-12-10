@@ -1,0 +1,63 @@
+# @tloncorp/tlon-skill 0.9.2 for riscv64 (glibc).
+#
+# Upstream ships two kinds of package: the wrapper "@tloncorp/tlon-skill" (SKILL.md, references, and a
+# bin/tlon.js that spawns the native binary) and one platform package per target
+# ("@tloncorp/tlon-skill-linux-x64", ...), each holding a single `tlon` executable produced by
+# `bun build --compile`. A compiled bun executable is the bun runtime plus the bundled program, so a riscv64
+# tlon needs a riscv64 bun: ours (recipes/bun 1.4.5, JIT-less JavaScriptCore), fetched in commands/build
+# by pinned sha256 and used as the compiler. Upstream's own build runs `node scripts/build-all.js --target=...`;
+# this recipe runs the same `bun build scripts/main.ts --compile` natively instead of with `--target`,
+# because bun can only cross-compile to targets it can download a runtime for.
+#
+# Source changes: none. The wrapper's two JavaScript files each gain one line, a "linux-riscv64" entry in
+# their PLATFORMS table; upstream's tables have no riscv64 key, so `tlon` stops with "Unsupported platform".
+upstream:
+  repo: https://github.com/tloncorp/tlon-apps
+  ref: tlon-skill-v0.9.2
+
+toolchain: native
+variants: [glibc]
+artifacts:
+  path: out/tlon-skill-linux-riscv64/tlon
+
+npm_publish:
+  - role: binary
+    name: "@tloncorp/tlon-skill-linux-riscv64"
+    version: 0.9.2
+    dir: out/tlon-skill-linux-riscv64
+    os: linux
+    cpu: riscv64
+    libc: glibc
+    main: tlon
+    manifest_shape: template
+    manifest_template: templates/platform-package.json
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  - role: main
+    name: "@tloncorp/tlon-skill"
+    version: 0.9.2
+    dir: out/tlon-skill
+    base:
+      kind: upstream-tarball
+      url: https://registry.npmjs.org/@tloncorp/tlon-skill/-/tlon-skill-0.9.2.tgz
+      integrity: sha512-iEfgYDP/gbQw3BokRTAQZKaftwZC9co/pmc4vOUtXGogrH3mRn1kXgr//IwFEdOmVlM6lAQss5p8Ahg7mTNUXQ==
+    overlay:
+      - bin/tlon.js
+      - scripts/postinstall.js
+    allow_overwrite: true
+    manifest_shape: upstream
+    optional_dependencies:
+      - "@tloncorp/tlon-skill-linux-riscv64"
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+# The published packages are installed from the group registry and run on real riscv64
+# (commands/verify). The publish job renders this for every recipe.
+physical:
+  registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  auth: none
+  source: registry
+  variants: [glibc]

@@ -1,0 +1,58 @@
+#!/bin/bash
+# Compiles scripts/main.ts of the monorepo checkout (the source root) into one executable with a riscv64 bun, and
+# lays out the two npm packages.
+#
+#   out/tlon-skill-linux-riscv64/tlon     the compiled executable
+#   out/tlon-skill-linux-riscv64/lib/     the ICU 74 libraries the bun runtime inside it links
+#   out/tlon-skill/{bin/tlon.js,scripts/postinstall.js}   upstream's two files plus a riscv64 PLATFORMS entry
+set -euo pipefail
+
+# The compiler: our riscv64 bun (see .stat), pinned by sha256.
+BUN_VERSION=1.4.5
+BUN_SHA256=1b6c2261e0584776aa6f01d9682f247cbe199da9fbc28b5b98c09cc81c588f21
+TC="$(mktemp -d)"
+curl -fsSL -o "$TC/bun.tar.gz" "https://github.com/HNO3Miracle/bun-riscv64/releases/download/v${BUN_VERSION}/bun-linux-riscv64-${BUN_VERSION}-r2.tar.gz"
+echo "$BUN_SHA256  $TC/bun.tar.gz" | sha256sum -c -
+tar -xzf "$TC/bun.tar.gz" -C "$TC" --strip-components=1
+export LD_LIBRARY_PATH="$TC/lib"
+BUN="$TC/bun"
+[ "$("$BUN" --version)" = "$BUN_VERSION" ]
+
+ROOT="$PWD"
+PKG=packages/tlon-skill
+VERSION="$("$BUN" -p "require('./$PKG/package.json').version")"
+# CI exports RECIPE_DIR to the test step only; the repository is mounted at /w in the build container.
+want="$(basename "${RECIPE_DIR:-/w/packages/tlon-skill/0.9.2}")"
+[ "$VERSION" = "$want" ] || { echo "ERROR: checkout is tlon-skill $VERSION, recipe is $want" >&2; exit 1; }
+
+# The packages scripts/main.ts imports: tlon-skill itself and the workspace package @tloncorp/api it resolves to.
+# `hoisted` because the program imports `zod`, which only @tloncorp/api declares (pnpm's hoisting makes that work upstream).
+"$BUN" install --linker hoisted --filter '@tloncorp/tlon-skill' --filter '@tloncorp/api' --ignore-scripts
+
+# `tlon-source` is the export condition under which @tloncorp/api resolves to src/ (upstream's tsconfig sets it
+# as a customCondition); without it the import wants an unbuilt dist/.
+(cd "$PKG" && "$BUN" build scripts/main.ts --compile --conditions tlon-source \
+  --outfile dist/tlon --define "__VERSION__=\"$VERSION\"")
+
+PLATFORM=out/tlon-skill-linux-riscv64
+WRAPPER=out/tlon-skill
+rm -rf out
+mkdir -p "$PLATFORM/lib" "$WRAPPER/bin" "$WRAPPER/scripts"
+install -m 0755 "$PKG/dist/tlon" "$PLATFORM/tlon"
+cp -a "$TC/lib/." "$PLATFORM/lib/"
+
+# The executable is a copy of the bun above, so it carries its RPATH ($ORIGIN/lib): lib/ next to it is found wherever npm puts the package.
+
+file "$PLATFORM/tlon" | grep -q "UCB RISC-V" || { echo "ERROR: tlon is not a RISC-V executable" >&2; exit 1; }
+LC_ALL=C readelf -d "$PLATFORM/tlon" | sed -n "s/.*Shared library: \[\(.*\)\]/\1/p" | grep -qx "libc.so.6" \
+  || { echo "ERROR: not linked against glibc" >&2; exit 1; }
+
+# Upstream's wrapper files with one extra platform. Exactly one line may be added to each, or upstream changed
+# shape and the edit has to be looked at.
+for f in bin/tlon.js scripts/postinstall.js; do
+  sed "s#^\( *\)'linux-arm64': '@tloncorp/tlon-skill-linux-arm64',#&\n\1'linux-riscv64': '@tloncorp/tlon-skill-linux-riscv64',#" \
+    "$PKG/$f" > "$WRAPPER/$f"
+  [ "$(diff "$PKG/$f" "$WRAPPER/$f" | grep -c '^>')" = 1 ] || { echo "ERROR: $f did not gain exactly one line" >&2; exit 1; }
+done
+rm -rf "$TC"
+echo "[build] tlon $VERSION: $(du -h "$PLATFORM/tlon" | cut -f1), $(ls "$PLATFORM/lib" | wc -l) libraries"
