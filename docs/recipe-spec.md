@@ -357,7 +357,7 @@ there the tree holds both halves, and a missing directory is a failure.
 
 | shape | behaviour |
 | --- | --- |
-| `upstream` | the manifest that came with the package is kept field for field; only `optionalDependencies` (merged, see below) and `publishConfig.registry` are written |
+| `upstream` | the manifest that came with the package is kept field for field; only `optionalDependencies` (merged, see below) and `publishConfig.registry` are written, and a `publishConfig.provenance` is dropped (see below) |
 | `generated` | created when missing, updated when present: `name`/`version` come from `.stat`, and `os`/`cpu`/`libc`/`main`/`engines` are written when declared |
 | `template` | `templates/package.json` with `{{name}} {{version}} {{registry}} {{os}} {{cpu}} {{libc}} {{main}}` substituted; a leftover placeholder is an error |
 
@@ -380,6 +380,12 @@ gives `publishConfig` precedence over `--registry`, so an upstream manifest pinn
 npmjs.org would send the tarball somewhere the recipe never asked for. With
 `upstream` the realignment is the only edit a republished package carries, and it is
 recorded in the log.
+
+`publishConfig.provenance` is removed, whatever the shape. A provenance statement says
+that upstream's CI built this tarball from its repository, which a republish cannot
+claim, and npm lets `publishConfig` win over `--provenance=false`: left in place (as
+`@swc/core` ships it), npm tries to mint an attestation and the publish fails. The
+removal is logged like the registry realignment.
 
 ### 6.3 Visibility, replacement and what green means
 

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Proves that the *published* @swc/core wrapper works on real riscv64 hardware.
+#
+# The consumer's question (spec §12): after `npm install @swc/core` from the registry
+# we publish to, does npm pull the riscv64 binding through optionalDependencies, does
+# binding.js find it by package name (and the postinstall keep it, rather than fall
+# back to @swc/wasm), and do transform, minify, parse and a Wasm plugin run on this CPU?
+#
+# Inputs come from the generated wrapper (scripts/physical_template.sh):
+# PHYSICAL_CONSUMER holds the consumer project npm installed into. Facts and checks go
+# back through physical_fact / physical_check.
+set -euo pipefail
+
+consumer="${PHYSICAL_CONSUMER:?physical.sh sets PHYSICAL_CONSUMER}"
+pkg=@swc/core
+pkg_dir="$consumer/node_modules/$pkg"
+[ -d "$pkg_dir" ] || {
+  echo "ERROR: $pkg is not installed in $consumer" >&2
+  exit 13
+}
+
+cat >"$PHYSICAL_WORK/verify.js" <<'JS'
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const consumer = process.env.PHYSICAL_CONSUMER;
+const emit = (kind, ...fields) => process.stdout.write([kind, ...fields].join('\t') + '\n');
+const pkgDir = path.join(consumer, 'node_modules', '@swc', 'core');
+
+// 1. The wrapper is JavaScript only: binding.js tries ./swc.linux-riscv64-*.node before
+//    the platform package, so a binary inside the wrapper would win - and would be
+//    offered to every CPU.
+const wrapperBinaries = fs.readdirSync(pkgDir, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.node'));
+assert.deepStrictEqual(wrapperBinaries.map((e) => e.name), [], 'the wrapper must not ship a .node file');
+emit('check', 'wrapper-is-javascript', 'ok', 'no .node file inside the wrapper');
+
+// 2. The binding arrives as an optional dependency, under the name binding.js asks for.
+const abi = ({ glibc: 'gnu', musl: 'musl' })[(process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0]];
+assert.ok(abi, `unknown ABI in PHYSICAL_VARIANTS: ${process.env.PHYSICAL_VARIANTS}`);
+const bindingName = `@swc/core-linux-riscv64-${abi}`;
+const bindingDir = path.join(consumer, 'node_modules', '@swc', `core-linux-riscv64-${abi}`);
+assert.ok(fs.existsSync(bindingDir), `npm did not install ${bindingName}: optionalDependencies did not resolve`);
+const binding = path.join(bindingDir, `swc.linux-riscv64-${abi}.node`);
+assert.ok(fs.existsSync(binding), `${bindingName} has no ${path.basename(binding)}`);
+emit('fact', 'binding', binding);
+emit('check', 'binding-package', 'ok', `${bindingName} installed with ${path.basename(binding)}`);
+
+// The postinstall installs @swc/wasm when the native binding does not load. Its
+// presence means the consumer is running the Wasm fallback, not this build.
+assert.ok(!fs.existsSync(path.join(consumer, 'node_modules', '@swc', 'wasm')),
+  'postinstall fell back to @swc/wasm: the native binding did not load at install time');
+emit('check', 'no-wasm-fallback', 'ok', 'postinstall kept the native binding');
+
+// 3. Run it, through the consumer's own resolution.
+const swc = require(pkgDir);
+const loaded = Object.keys(require.cache).filter((p) => p.endsWith('.node'));
+assert.deepStrictEqual(loaded, [fs.realpathSync(binding)], `binding.js loaded ${loaded}, not ${binding}`);
+emit('check', 'loader', 'ok', `binding.js loaded ${bindingName}`);
+emit('fact', 'swc_version', swc.version);
+
+const { code } = swc.transformSync(
+  'import type { T } from "./t"; export const f = async (a?: T) => a?.b ?? <div>{a}</div>;',
+  { filename: 'in.tsx', jsc: { parser: { syntax: 'typescript', tsx: true }, target: 'es5' } }
+);
+assert.ok(!/import type|\?\?|\?\./.test(code), `TypeScript/ES2020 syntax survived: ${code}`);
+assert.ok(/React\.createElement|_jsx/.test(code), `JSX was not transformed: ${code}`);
+emit('check', 'transform', 'ok', `typescript + jsx to es5, ${code.length} bytes`);
+
+const { code: min } = swc.minifySync('function add(first, second) { return first + second; } console.log(add(1, 2));',
+  { compress: true, mangle: true });
+assert.ok(min.length < 60 && min.includes('console.log'), `minify gave: ${min}`);
+emit('check', 'minify', 'ok', `${min.length} bytes`);
+
+// 4. The Wasm plugin runtime (the "plugin" feature, wasmer + Cranelift): a published
+//    plugin is JIT-compiled for this CPU, then loaded from the compiled-module cache.
+if (process.env.SWC_PLUGIN_WASM) {
+  const opts = {
+    filename: 'in.ts',
+    jsc: {
+      parser: { syntax: 'typescript' },
+      experimental: {
+        cacheRoot: path.join(process.env.PHYSICAL_WORK, 'plugin-cache'),
+        plugins: [[process.env.SWC_PLUGIN_WASM, { lodash: { transform: 'lodash/{{member}}' } }]],
+      },
+    },
+  };
+  for (const run of ['compile', 'cached']) {
+    const t = Date.now();
+    const out = swc.transformSync('import { map } from "lodash"; map([]);', opts).code;
+    assert.ok(out.includes('"lodash/map"'), `the Wasm plugin did not run (${run}): ${out}`);
+    emit('check', `plugin-${run}`, 'ok', `@swc/plugin-transform-imports rewrote the import (${Date.now() - t} ms)`);
+  }
+} else {
+  emit('check', 'plugin', 'unknown', 'the test plugin could not be installed from the registry');
+}
+
+const ast = swc.parseSync('let x = 1 + 2;', { syntax: 'ecmascript' });
+assert.strictEqual(ast.type, 'Module');
+emit('check', 'parse', 'ok', 'Module with ' + ast.body.length + ' statement(s)');
+JS
+
+# A published Wasm plugin for check 4, pinned to the version commands/test uses. It
+# comes from the same read registry; if that registry cannot serve it, the check says
+# "unknown" instead of blaming the package under test.
+plugin_dir="$PHYSICAL_WORK/plugin"
+mkdir -p "$plugin_dir"
+if npm install --prefix "$plugin_dir" --no-audit --no-fund --no-package-lock --ignore-scripts \
+     --registry "${PHYSICAL_REGISTRY:?}" "@swc/plugin-transform-imports@18.0.4" >/dev/null 2>&1; then
+  export SWC_PLUGIN_WASM="$plugin_dir/node_modules/@swc/plugin-transform-imports/swc_plugin_transform_imports.wasm"
+  [ -f "$SWC_PLUGIN_WASM" ] || unset SWC_PLUGIN_WASM
+fi
+
+out="$PHYSICAL_WORK/verify.out"
+err="$PHYSICAL_WORK/verify.err"
+rc=0
+node "$PHYSICAL_WORK/verify.js" >"$out" 2>"$err" || rc=$?
+
+binding=""
+while IFS=$'\t' read -r kind a b c; do
+  case "$kind" in
+    fact)
+      physical_fact "$a" "$b"
+      if [ "$a" = "binding" ]; then binding="$b"; fi
+      ;;
+    check) physical_check "$a" "$b" "$c" ;;
+  esac
+done <"$out"
+
+if [ "$rc" -ne 0 ]; then
+  sed -e 's/^/  /' "$err" >&2
+  echo "ERROR: $pkg does not run on this hardware" >&2
+  exit 14
+fi
+[ -n "$binding" ] || { echo "ERROR: the binding path was not reported" >&2; exit 14; }
+physical_elf "$binding" || exit 14
+
+# Only one ABI executes here. The other platform package is usually not installed (npm
+# skips the libc that does not match); when it is, check presence and architecture.
+for abi in gnu musl; do
+  companion="$consumer/node_modules/@swc/core-linux-riscv64-$abi/swc.linux-riscv64-$abi.node"
+  if [ ! -f "$companion" ]; then
+    physical_check "companion-$abi" unknown "not installed here (optional dependency for the other libc)"
+    continue
+  fi
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+done

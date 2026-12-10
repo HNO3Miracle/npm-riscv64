@@ -1441,6 +1441,18 @@ class ManifestGenerationTests(unittest.TestCase):
         self.assertEqual(self.manifest()["publishConfig"]["access"], "public")
         self.assertIn("publishConfig.registry", result.stdout)
 
+    def test_a_provenance_pin_is_dropped(self):
+        # @swc/core ships publishConfig.provenance: true. npm prefers publishConfig over
+        # the command line, so a republish would try to mint an attestation and fail.
+        self.write_manifest({"name": "@demo/widget", "version": "1.0.0",
+                             "publishConfig": {"access": "public", "provenance": True,
+                                               "registry": "https://registry.npmjs.org/"}})
+        result = self.prepare(self.spec())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("provenance", self.manifest()["publishConfig"])
+        self.assertEqual(self.manifest()["publishConfig"]["access"], "public")
+        self.assertIn("publishConfig.provenance", result.stdout)
+
     def test_generate_keeps_an_equal_registry_untouched(self):
         self.write_manifest({"name": "@demo/widget", "version": "1.0.0",
                              "publishConfig": {"registry": "https://example.invalid"}})

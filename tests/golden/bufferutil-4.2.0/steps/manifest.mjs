@@ -195,6 +195,15 @@ if (mode === "--prepare") {
       );
     }
     pkg.publishConfig.registry = spec.registry;
+    // A provenance statement attests that upstream's CI built *this* tarball from its
+    // repository; a republish cannot carry one, and npm makes publishConfig win over
+    // any --provenance=false on the command line. Left in place (@swc/core ships
+    // "provenance": true), npm tries to mint an attestation and the publish fails:
+    // without an id-token in GitHub Actions, or with "provider: null" elsewhere.
+    if ("provenance" in pkg.publishConfig) {
+      changes.push("publishConfig.provenance " + JSON.stringify(pkg.publishConfig.provenance) + " dropped");
+      delete pkg.publishConfig.provenance;
+    }
   }
 
   if (spec.readme_text) {

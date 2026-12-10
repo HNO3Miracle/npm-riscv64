@@ -1,0 +1,107 @@
+#!/bin/bash
+# Builds the @swc/core native binding for riscv64 and stages it as its own platform
+# package. Runs in the cross image (amd64 + riscv64 cross toolchain): the workspace is
+# large and the release profile is fat LTO with one codegen unit, so under qemu it
+# would not finish in a CI job.
+#
+# The binding goes into out/binding-<libc>/, not into the wrapper: binding.js tries
+# ./swc.linux-riscv64-<abi>.node first and then @swc/core-linux-riscv64-<abi>, and a
+# binary inside the wrapper would be published for every CPU.
+set -euo pipefail
+
+libc="${RISCV_LIBC:-glibc}"
+case "$libc" in
+  glibc) abi="gnu" ;;
+  musl) abi="musl" ;;
+  *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;
+esac
+
+TARGET="${RISCV_TARGET:-riscv64gc-unknown-linux-$abi}"
+BINDING_NAME="swc.linux-riscv64-$abi.node"
+BINDING_DIR="out/binding-$libc"
+WRAPPER="out/core"
+
+test -f "$WRAPPER/binding.js" || {
+  echo "ERROR: the wrapper is missing ($WRAPPER/binding.js); the fetch step places it there" >&2
+  exit 1
+}
+
+# The rust-toolchain file pins a nightly (the workspace uses -Zshare-generics). It is
+# installed up front with the riscv64 target, so rustup does not install it on first
+# use without that target.
+toolchain="$(tr -d '[:space:]' < rust-toolchain)"
+[ -n "$toolchain" ] || { echo "ERROR: rust-toolchain is empty" >&2; exit 1; }
+rustup toolchain install "$toolchain" --profile minimal --target "$TARGET" --no-self-update
+export RUSTUP_TOOLCHAIN="$toolchain"
+
+# .cargo/config.toml has no riscv64 entry, so the target would inherit only
+# [build] rustflags. A target entry replaces those, which is why -Zshare-generics=y is
+# repeated. The rest is what upstream gives its other Linux targets:
+#   gnu:  -Wl,-z,nodelete, as on x86_64/aarch64/armv7 gnu (a napi addon must not be
+#         unloaded while worker threads still run its code);
+#   musl: -crt-static (a cdylib cannot be static) and -lgcc, as on aarch64 musl.
+target_env="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
+if [ "$abi" = "gnu" ]; then
+  flags="-C link-args=-Wl,-z,nodelete -Zshare-generics=y"
+else
+  flags="-C target-feature=-crt-static -C link-arg=-lgcc -Zshare-generics=y"
+fi
+export "CARGO_TARGET_${target_env}_RUSTFLAGS=$flags"
+
+# Features (see .stat):
+#   gnu:  upstream's defaults, swc_v1 plus "plugin" - the Wasm plugin runtime (wasmer
+#         with Cranelift, which has a riscv64 backend), as on x64/aarch64;
+#   musl: swc_v1 only, as upstream builds ppc64le/s390x. wasmer-vm's riscv64 trap
+#         handler reads libc::REG_PC / REG_SP, which the libc crate defines for
+#         riscv64 gnu but not for riscv64 musl, so wasmer-vm does not compile there.
+if [ "$abi" = "gnu" ]; then
+  features=()
+else
+  features=(--no-default-features --features swc_v1)
+fi
+echo "[build] cargo +$toolchain build --release -p binding_core_node --target $TARGET ${features[*]}"
+echo "[build] CARGO_TARGET_${target_env}_RUSTFLAGS=$flags"
+cargo build --release -p binding_core_node --target "$TARGET" ${features[@]+"${features[@]}"}
+
+mkdir -p "$BINDING_DIR"
+# The release profile already strips symbols (strip = "symbols" in Cargo.toml).
+install -m 0644 "target/$TARGET/release/libbinding_core_node.so" "$BINDING_DIR/$BINDING_NAME"
+# npm packs LICENSE whatever "files" says, and upstream's platform tarballs carry it.
+install -m 0644 LICENSE "$BINDING_DIR/LICENSE"
+
+if ! file -b "$BINDING_DIR/$BINDING_NAME" | grep -q "RISC-V"; then
+  echo "ERROR: $BINDING_DIR/$BINDING_NAME is not a RISC-V object:" >&2
+  file "$BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+
+# The C library the binary links has to be the one its name promises. Exact match:
+# glibc's is "libc.so.6", musl's is "libc.so", and a prefix match accepts both.
+links="$(riscv64-linux-"$abi"-objdump -p "$BINDING_DIR/$BINDING_NAME" 2>/dev/null \
+  | sed -n 's/^ *NEEDED *//p' || true)"
+if [ -z "$links" ]; then
+  echo "ERROR: cannot read the dynamic section of $BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+printf '%s\n' "$links"
+if printf '%s\n' "$links" | grep -qx "libc.so.6"; then
+  actual="glibc"
+elif printf '%s\n' "$links" | grep -qx "libc.so"; then
+  actual="musl"
+else
+  echo "ERROR: $BINDING_NAME links against no C library we recognise (${abi} expected):" >&2
+  printf '%s\n' "$links" >&2
+  exit 1
+fi
+if [ "$actual" != "$libc" ]; then
+  echo "ERROR: $BINDING_NAME is linked against $actual, but this job builds $libc" >&2
+  exit 1
+fi
+
+entries="$(find "$BINDING_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')"
+if [ "$entries" != "LICENSE $BINDING_NAME " ]; then
+  echo "ERROR: $BINDING_DIR holds [$entries]; only LICENSE and $BINDING_NAME belong there" >&2
+  exit 1
+fi
+
+echo "[build] binding: $BINDING_DIR/$BINDING_NAME ($(du -h "$BINDING_DIR/$BINDING_NAME" | cut -f1))"

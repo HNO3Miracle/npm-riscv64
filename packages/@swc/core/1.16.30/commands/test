@@ -1,0 +1,206 @@
+#!/bin/bash
+# Runs on riscv64 (the test image): the cross-built binding has to load and transform
+# code on the target CPU, in the layout a consumer installs.
+#
+# Before upstream's tests run, this step checks what only this side can check:
+#
+#   1. the artifact is a RISC-V object;
+#   2. the wrapper carries no .node file - the binary ships as its own package;
+#   3. the platform package packs exactly manifest + README + LICENSE + binary, the
+#      shape of upstream's own raw-addon platform tarballs (ppc64, s390x), and the
+#      installed wrapper loads @swc/core-linux-riscv64-<gnu|musl> through binding.js.
+#
+# The suite is upstream's packages/core/__tests__, run with vitest (rstest, upstream's
+# runner, needs rspack, which has no riscv64 build). The tests import ".." - the
+# package root - so they run inside a copy of the *installed* wrapper, next to its
+# real index.js, with tests/ (their fixtures) alongside as in the source tree.
+set -euo pipefail
+
+case "${RISCV_LIBC:-glibc}" in
+  glibc) ABI=gnu ;;
+  musl) ABI=musl ;;
+  *) echo "ERROR: RISCV_LIBC=${RISCV_LIBC} is not a known ABI" >&2; exit 1 ;;
+esac
+libc="${RISCV_LIBC:-glibc}"
+
+WRAPPER="out/core"
+BINDING_DIR="out/binding-$libc"
+BINDING_NAME="swc.linux-riscv64-$ABI.node"
+BINDING_PKG="@swc/core-linux-riscv64-$ABI"
+ARTIFACT="$BINDING_DIR/$BINDING_NAME"
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+recipe_dir="${RECIPE_DIR:-}"
+[ -n "$recipe_dir" ] || fail "RECIPE_DIR is not set; this step reads its config from the recipe"
+expected_version="$(basename "$recipe_dir")"
+publish_registry="${RUYI_NPM_PUBLISH:-}"
+[ -n "$publish_registry" ] || fail "RUYI_NPM_PUBLISH is not set; the packed manifest has to name the publish registry"
+
+echo "== riscv64 binding"
+[ -f "$ARTIFACT" ] || fail "missing $ARTIFACT (the build step places it there)"
+if ! file -b "$ARTIFACT" | grep -q "RISC-V"; then
+  file "$ARTIFACT" >&2
+  fail "$ARTIFACT is not a RISC-V object"
+fi
+echo "[test] artifact: $(file -b "$ARTIFACT" | cut -d, -f1-3)"
+
+echo "== the wrapper stays upstream's"
+if find "$WRAPPER" -name '*.node' -print -quit | grep -q .; then
+  fail "$WRAPPER carries a .node file; the binding ships as its own package"
+fi
+version="$(node -p 'require("./out/core/package.json").version')"
+[ "$version" = "$expected_version" ] || fail "the wrapper is $version, the recipe publishes $expected_version"
+echo "[test] @swc/core@$version, no .node file under $WRAPPER"
+
+echo "== the platform package, packed the way the publish step packs it"
+work="$PWD/.riscv64-tests"
+rm -rf "$work"
+mkdir -p "$work/app" "$work/binding"
+cp "$ARTIFACT" "$BINDING_DIR/LICENSE" "$work/binding/"
+
+render() {
+  sed -e "s|{{name}}|$BINDING_PKG|g" \
+      -e "s|{{version}}|$version|g" \
+      -e "s|{{registry}}|$publish_registry|g" \
+      -e "s|{{os}}|linux|g" \
+      -e "s|{{cpu}}|riscv64|g" \
+      -e "s|{{libc}}|$libc|g" \
+      -e "s|{{main}}|$BINDING_NAME|g" \
+      "$1"
+}
+render "$recipe_dir/templates/package.json" > "$work/binding/package.json"
+render "$recipe_dir/templates/README.md" > "$work/binding/README.md"
+
+(cd "$work/binding" && npm pack --dry-run --json --ignore-scripts > "$work/binding.json")
+node - "$work/binding.json" "$BINDING_NAME" <<'JS'
+const fs = require("node:fs");
+const [, , reportPath, binary] = process.argv;
+const report = JSON.parse(fs.readFileSync(reportPath, "utf8"))[0];
+const files = (report.files || []).map((f) => f.path).sort();
+const expected = [binary, "LICENSE", "README.md", "package.json"].sort();
+if (JSON.stringify(files) !== JSON.stringify(expected)) {
+  console.error(`[test] the platform package would ship ${JSON.stringify(files)}, expected ${JSON.stringify(expected)}`);
+  process.exit(1);
+}
+console.log(`[test] the platform package ships ${files.join(", ")} (${report.unpackedSize} bytes unpacked)`);
+JS
+
+(cd "$WRAPPER" && npm pack --dry-run --json --ignore-scripts > "$work/wrapper.json")
+node - "$work/wrapper.json" <<'JS'
+const fs = require("node:fs");
+const report = JSON.parse(fs.readFileSync(process.argv[2], "utf8"))[0];
+const binaries = (report.files || []).map((f) => f.path).filter((f) => f.endsWith(".node"));
+if (binaries.length) {
+  console.error(`[test] npm would publish ${binaries.join(", ")} inside the wrapper`);
+  process.exit(1);
+}
+console.log(`[test] the wrapper ships ${report.entryCount} files and no binary`);
+JS
+
+echo "== install what a consumer gets"
+# --ignore-scripts, as the publish step packs: upstream's manifest keeps its dev
+# scripts (lightningcss: prepare = patch-package), which have nothing to run on here.
+(cd "$WRAPPER" && npm pack --ignore-scripts --pack-destination "$work/app" >/dev/null)
+(cd "$work/binding" && npm pack --ignore-scripts --pack-destination "$work/app" >/dev/null)
+cp "$recipe_dir/tests/package.json" "$work/app/package.json"
+(
+  cd "$work/app"
+  # --ignore-scripts: the wrapper's postinstall would install @swc/wasm when the
+  # binding fails to load, and that fallback must not hide a broken binding here.
+  npm install --no-audit --no-fund --no-package-lock --ignore-scripts \
+    vitest "./swc-core-$version.tgz" "./swc-core-linux-riscv64-$ABI-$version.tgz" >/dev/null
+)
+installed="$work/app/node_modules/@swc/core"
+[ -f "$work/app/node_modules/$BINDING_PKG/$BINDING_NAME" ] || fail "npm did not install $BINDING_PKG"
+[ -f "$installed/binding.js" ] || fail "npm did not install the wrapper"
+if find "$installed" -name '*.node' -print -quit | grep -q .; then
+  fail "the installed wrapper carries a .node file, so the binding package is not what gets loaded"
+fi
+
+(
+  cd "$work/app"
+  node -e '
+    const swc = require("@swc/core");
+    const want = require.resolve(process.argv[1]);
+    const loaded = Object.keys(require.cache).filter((p) => p.endsWith(".node"));
+    if (loaded.length !== 1 || loaded[0] !== want) {
+      console.error("[test] loaded", loaded, "expected", want);
+      process.exit(1);
+    }
+    const { code } = swc.transformSync("const f = (a: number): number => a ?? 1;", {
+      jsc: { parser: { syntax: "typescript" }, target: "es5" },
+    });
+    if (!/function/.test(code) || /: number/.test(code)) {
+      console.error("[test] transform gave", code);
+      process.exit(1);
+    }
+    console.log("[test] loaded " + want + "; transformSync ok (swc " + swc.version + ")");
+  ' "$BINDING_PKG/$BINDING_NAME"
+)
+
+echo "== a published Wasm plugin (jsc.experimental.plugins)"
+# glibc is built with upstream's "plugin" feature (wasmer + Cranelift), musl without it
+# (see .stat). The plugin is a pinned test dependency (tests/package.json). On glibc
+# the first run JIT-compiles it for this CPU and the second loads the compiled module
+# from the cache; on musl, a plugin config is ignored (no crash, no rewrite).
+(
+  cd "$work/app"
+  node -e '
+    const swc = require("@swc/core");
+    const [cacheRoot, abi] = process.argv.slice(1);
+    const opts = {
+      filename: "in.ts",
+      jsc: {
+        parser: { syntax: "typescript" },
+        experimental: {
+          cacheRoot,
+          plugins: [[require.resolve("@swc/plugin-transform-imports"), { lodash: { transform: "lodash/{{member}}" } }]],
+        },
+      },
+    };
+    const src = "import { map } from \"lodash\"; map([]);";
+    if (abi === "musl") {
+      // Built without "plugin", swc ignores jsc.experimental.plugins without an error.
+      // Pin that down: no crash, no rewrite.
+      const { code } = swc.transformSync(src, opts);
+      if (code.includes("lodash/map")) {
+        console.error("[test] the musl build ran a plugin it was built without:", code);
+        process.exit(1);
+      }
+      console.log("[test] musl build: plugins are ignored, as built without the plugin feature");
+      process.exit(0);
+    }
+    for (const run of ["compile", "cached"]) {
+      const t = Date.now();
+      const { code } = swc.transformSync(src, opts);
+      if (!code.includes("\"lodash/map\"")) { console.error("[test] the plugin did not run:", code); process.exit(1); }
+      console.log(`[test] plugin ${run}: ok (${Date.now() - t} ms)`);
+    }
+  ' "$work/plugin-cache" "$ABI"
+)
+
+echo "== upstream's own tests (packages/core/__tests__, vitest)"
+# A copy, not node_modules itself: vitest does not collect files under node_modules.
+# The copy sits inside the app, so binding.js still resolves the platform package
+# and the wrapper's dependencies from app/node_modules.
+under_test="$work/app/swc-core-under-test"
+cp -R "$installed" "$under_test"
+cp -R packages/core/__tests__ packages/core/tests "$under_test/"
+exclude=()
+skip_file="$recipe_dir/tests/riscv64-skip.txt"
+if [ -f "$skip_file" ]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    if [ -n "$line" ]; then
+      exclude+=(--exclude "$line")
+    fi
+  done < "$skip_file"
+fi
+(
+  cd "$under_test"
+  CI=1 "$work/app/node_modules/.bin/vitest" run \
+    --config "$recipe_dir/tests/vitest.config.mjs" --root "$under_test" \
+    ${exclude[@]+"${exclude[@]}"}
+)

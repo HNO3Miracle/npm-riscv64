@@ -1,0 +1,8 @@
+# Test files left out of the riscv64 run (commands/test passes each as --exclude).
+# One path per line, relative to the package root; '#' starts a comment.
+#
+# Not a riscv64 failure: two of its cases call toMatchInlineSnapshot() inside
+# describe.each, which upstream's runner (rstest) allows and vitest refuses
+# ("InlineSnapshot cannot be used inside of test.each or describe.each"). vitest
+# excludes whole files, so the file's other cases are left out with them.
+__tests__/transform/issue_3067_test.mjs

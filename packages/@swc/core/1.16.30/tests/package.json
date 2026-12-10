@@ -1,0 +1,13 @@
+{
+  "name": "swc-core-riscv64-tests",
+  "private": true,
+  "description": "Upstream's own packages/core/__tests__, run against the installed package on riscv64.",
+  "devDependencies": {
+    "@swc/plugin-transform-imports": "18.0.4",
+    "sourcemap-validator": "^2.1.0",
+    "vitest": "^3.2.4"
+  },
+  "overrides": {
+    "esbuild": "0.28.2"
+  }
+}
