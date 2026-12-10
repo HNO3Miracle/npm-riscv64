@@ -1106,10 +1106,18 @@ def real_recipes():
     found = []
     for stat in sorted((ROOT / "packages").glob("**/.stat")):
         parts = stat.parent.relative_to(ROOT / "packages").parts
-        if len(parts) == 2:
-            found.append((parts[0], parts[1], stat.parent))
-        elif len(parts) == 3:
-            found.append(("%s/%s" % (parts[0], parts[1]), parts[2], stat.parent))
+        if len(parts) not in (2, 3):
+            continue
+        pkg = parts[0] if len(parts) == 2 else "%s/%s" % (parts[0], parts[1])
+        ver = parts[-1]
+        # `physical:` is optional: a recipe without it is simply not verified on silicon,
+        # and its hardware action does not exist to render. This helper answers "which
+        # recipes claim hardware verification", not "which recipes exist" - a recipe that
+        # claims it without a verify snippet is caught by the claim script's third exit
+        # code and by `--check-all`, not here.
+        if not rl.load_stat(rl.find_target(ROOT / "packages", pkg, ver)).get("physical"):
+            continue
+        found.append((pkg, ver, stat.parent))
     return found
 
 

@@ -1439,9 +1439,12 @@ class CliTests(unittest.TestCase):
             self.assertTrue((out / "npm.json").is_file())
             self.assertTrue((out / "npm.md").is_file())
             report = json.loads((out / "report.json").read_text(encoding="utf-8"))
-            # One row per recipe; the count is asserted rather than inferred so a recipe
-            # that silently stops producing rows is caught here.
-            self.assertEqual(report["riscv64_rows"], 4)
+            # One row per recipe. The expectation is derived from the tree - every
+            # `.stat` is a recipe version - so a new recipe updates this number while a
+            # recipe that silently stops producing a row still fails: the count is what
+            # was written, and the right-hand side is what the tree declares.
+            expected = len(sorted((ROOT / "packages").glob("**/.stat")))
+            self.assertEqual(report["riscv64_rows"], expected)
             self.assertEqual(report["registry"], None)
 
     def test_a_run_that_would_publish_nothing_refuses_instead(self):

@@ -142,9 +142,33 @@ fi
 # --- 3./4. linker and codegen ----------------------------------------------------
 # A wrapper around musl-gcc, because gcc supplies the -static/crt/libc wiring rustc
 # expects while lld does the actual link.
+#
+# The wrapper does not rely on `-fuse-ld=lld` finding anything: collect2 searches for
+# a program named `ld` next to the toolchain it drives, not on $PATH, so an image whose
+# lld lives in /usr/bin fails with `collect2: fatal error: cannot find 'ld'` even though
+# `ld.lld` is right there. Hence a private directory of the names gcc looks for, handed
+# over with `-B`: that makes the link depend on "some lld exists", not on where the
+# toolchain image happened to put it.
+LLD="$(command -v ld.lld || command -v lld || true)"
+if [ -z "$LLD" ]; then
+  for candidate in /usr/bin/ld.lld /usr/bin/lld /usr/lib/llvm-*/bin/ld.lld; do
+    [ -x "$candidate" ] && LLD="$candidate" && break
+  done
+fi
+if [ -z "$LLD" ]; then
+  echo "no lld found: this image cannot link a static riscv64 binary" >&2
+  echo "  rebuild it from docker/riscv64-cross.Dockerfile (it installs lld) and repin" >&2
+  echo "  RISCV_IMAGE; linking with the toolchain's bfd ld fails on this target" >&2
+  exit 1
+fi
+mkdir -p "$WORK/ld-bin"
+ln -sf "$LLD" "$WORK/ld-bin/ld"
+ln -sf "$LLD" "$WORK/ld-bin/ld.lld"
+ln -sf "$LLD" "$WORK/ld-bin/riscv64-linux-musl-ld"
+echo "linking with lld at $LLD (via -B$WORK/ld-bin)"
 cat > "$WORK/lld-wrap.sh" <<WRAP
 #!/bin/bash
-exec /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc "\$@" -fuse-ld=lld
+exec /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc -B"$WORK/ld-bin/" "\$@" -fuse-ld=lld
 WRAP
 chmod +x "$WORK/lld-wrap.sh"
 
