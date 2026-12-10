@@ -150,7 +150,7 @@ test fails, read the diff - when the change is intended, refresh the snapshot wi
 | L0 | `python3 -m unittest discover -s tests` | renderer, layering, change detection, rendered YAML validity, golden snapshot of the reference recipe |
 | L1 | `python3 tests/run_action_locally.py --pkg bufferutil --ver 4.2.0` | the rendered action actually fetches, builds and tests under riscv64 emulation |
 | L2 | `python3 tests/l2_publish.py` | publish order A→B, idempotency, manifest merge, name identity, partial-failure re-entry (verdaccio) |
-| L2 | `python3 tests/verify_published.py bufferutil 4.2.0` | what the registry serves, compared file by file with upstream's own tarball (`--shape prebuild\|wrapper\|platform`) |
+| L2 | `python3 tests/verify_published.py bufferutil 4.2.0` | what the registry serves, compared file by file with upstream's own tarball (`--shape prebuild\|wrapper\|platform\|payload`; `--changed <path>` names a file the recipe rewrites on purpose) |
 | patches | `python3 scripts/check_patches.py [--network]` | `upstream/*.patch` are real, declared, repository-free diffs that still apply |
 | L3 | GitHub Actions in a fork | emulated qemu, artifact reuse, real registry publishing |
 | L4 | `.github/workflows/verify-physical.yml` (or a manual run) | the published package installed and exercised on real riscv64 hardware |
@@ -610,6 +610,39 @@ npm_publish:
 
 npm then rejects those installs with `EBADPLATFORM` instead of falling back to upstream
 code, which is the honest signal when only our binary is meant to run.
+
+### One build covering two libcs
+
+`@openai/codex` is the recipe that exercises the rest of that space: upstream ships one
+JS launcher plus one payload *per platform*, and the payloads are versions of the same
+package (`@openai/codex@0.174.0-linux-x64`, `...-linux-arm64`, ...) reached through
+`optionalDependencies` aliases. We keep that layout rather than inventing a name, so:
+
+```
+@openai/codex@0.174.0                  the launcher, dist-tag `latest`
+@openai/codex@0.174.0-linux-riscv64   the payload, dist-tag `linux-riscv64`
+```
+
+npm installs the payload because the manifest says `"os": ["linux"], "cpu":
+["riscv64"]` and the launcher lists it as
+`"@openai/codex-linux-riscv64": "npm:@openai/codex@0.174.0-linux-riscv64"`. The
+launcher itself needs two lines to know what riscv64 is
+(`process.arch === "riscv64"` was falling into `Unsupported platform`); the recipe
+applies that as a patch and republishes the same version, which is why the delivered
+check needs `--changed bin/codex.js` to say the change is intended.
+
+The payload is **statically linked**, so one build serves both riscv64 userspaces
+(`covers: [glibc, musl]`). That is not a claim in YAML: the test step runs the same
+snippet a second time in the other userspace image (`RISCV_TEST_LIBC=glibc` here) and
+`scripts/assert_coverage.py` refuses to publish the second label unless every ELF file
+in the payload has no `PT_INTERP` and no `DT_NEEDED`. The platform manifest therefore
+carries no `libc` field - writing one would make npm refuse the install on a glibc host,
+which is precisely the host the claim is for.
+
+What the payload contains today is Phase A: `bin/codex`, `codex-path/rg` and
+`codex-resources/bwrap` (the binary finds both through `codex-package.json`, so a host's
+own `rg` or `bwrap` is never used). Voice and `codex-mode-host` are later phases; the
+test step reports a payload addition instead of pretending the set is closed.
 
 Pull requests only build and test; merging to `main` is the approval gate that also
 publishes. If publishing fails, the artifact is still there - the four build steps run

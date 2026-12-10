@@ -137,8 +137,12 @@ npm_publish:
     manifest_shape: upstream
     manifest_template: templates/package.json
     readme: templates/README.md
-    optional_dependencies:      # main only: platform packages it references
+    optional_dependencies:      # main only: platform packages it references by name
       - "@scope/binding-linux-riscv64-gnu"
+    #   ... and, when the published name is not what npm should resolve, by spec:
+    optional_dependency_specs:  # main only: aliases ("npm:<name>@<version>")
+      - name: "@scope/binding-linux-riscv64-gnu"
+        spec: "npm:<published name>@<that version>"
     # platform fields, written for generated/template shapes and for role=binding
     os: linux
     cpu: riscv64
@@ -195,6 +199,7 @@ Validation (the renderer refuses to build otherwise):
 | `npm_publish[].libc` is one ABI and must be declared in `variants` | a platform package is one ABI; two ABIs are two packages |
 | `overlay` paths must not carry an ABI tag | overlays are directories, and node-gyp-build tells ABIs apart by file name inside one directory |
 | `optional_dependencies` must name a platform package this recipe publishes | a wrapper pointing at a package that does not exist looks broken to a consumer |
+| `optional_dependency_specs` must be `npm:<name>@<version>` naming a platform entry this recipe publishes | an alias is resolved by the spec, not by the key: a spec pointing anywhere else installs a foreign or nonexistent package, and npm reports success |
 | `covers` must be a non-empty list of `glibc`/`musl`, in fixed order, containing every declared variant | it is what the homepage reports a consumer can install, so dropping a built ABI understates the package while inventing one overstates it |
 | `covers` beyond `variants` must be backed by a static artifact (`assert_coverage.py`) | a dynamically linked binary would need a loader a covered host does not have - the claim would fail exactly where it was advertised |
 | `physical.variants` must be a subset of `covers` | a hardware run verifies an ABI the artifact can run on, which covers names; a covered-but-emulated ABI is reported as unverified rather than as a pass |
@@ -232,6 +237,17 @@ Seven fixed names: `fetch`, `patch`, `build`, `test`, `publish`, `install`, `ver
   (`glibc` or `musl`), so the snippet can say which claim it is proving; `RISCV_VARIANT`
   still answers "what was built". Both runs run the *same* snippet, so a coverage check
   is a real check rather than a second smoke test.
+* The coverage run happens in a different *image* as well, because it has to be a
+  different userspace: the generated step derives it from the runtime image the job was
+  handed (`RISCV_TEST_IMAGE`, same repository, one tag over - `:riscv64` for a glibc
+  claim, `:musl` for a musl one), and refuses to run at all when the image it got is not
+  the userspace under claim. `RISCV_TEST_IMAGE_COVERED` overrides the derivation, and a
+  pinned image digest is taken as given rather than retagged.
+* `scripts/assert_coverage.py` is the gate behind that claim, and it inspects the trees
+  the recipe declares. It judges **ELF files only**: a published payload legitimately
+  carries metadata next to its binaries (`codex-package.json`), and data files say
+  nothing about a loader. An artifact set with no ELF file at all cannot support the
+  claim and fails.
 
 ## 4. Merging `common` and `patches`
 
