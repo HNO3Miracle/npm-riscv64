@@ -94,7 +94,16 @@ jobs:
     runs-on: ${{ vars.RISCV_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      # Every job here is a container compiling Rust, and the hosted runner has one pool
+      # of 16 GB for all of them at once. Measured on this repository's heaviest recipe
+      # (codex, ~1000 crates): one build of it peaks at 18.3 GB with four rustc jobs, and
+      # a single rustc in that build was 6.8 GB - so the recipe asks the machine how much
+      # it has and starts no more jobs than fit, while this cap decides how many builds
+      # share the pool. Two is what fits next to a light recipe; three is what the first
+      # run tried, and it was killed mid-build. The value is about memory, not time:
+      # raise it on a runner with more RAM, and set RISCV_MAX_PARALLEL=1 to make the
+      # matrix strictly serial when even two do not fit.
+      max-parallel: ${{ fromJSON(vars.RISCV_MAX_PARALLEL || '2') }}
       matrix:
         target: ${{ fromJSON(needs.detect.outputs.targets) }}
     steps:

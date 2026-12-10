@@ -359,6 +359,7 @@ Setup, in order:
    | `SKIP_PUBLISH` | `true` keeps the build running and skips publishing |
    | `RISCV_IMAGE`, `RISCV_CROSS_IMAGE` | use your own toolchain images |
    | `RISCV_RUNNER` | send the jobs to a self-hosted runner (see the next section) |
+   | `RISCV_MAX_PARALLEL` | how many matrix jobs share one runner's memory (default `2`) |
 
 What a run does:
 
@@ -383,6 +384,26 @@ Things that surprise people the first time:
 * the registry credential belongs to whoever administers the target registry. A fork
   cannot publish to `RuyiRepo`'s registry just by existing - it needs a credential that
   repository accepts, or `PUBLISH_REGISTRY` pointing at its own.
+
+## How much memory a build needs
+
+A build is a container compiling Rust, so the runner's memory - not its disk, not its
+time - is what gets exceeded first. Measured on this repository's heaviest recipe
+(codex, ~1000 crates, a 266 MB binary):
+
+| what | memory |
+| --- | --- |
+| one `rustc` compiling `codex-core` | 6.8 GB |
+| whole build, four `rustc` in parallel | 18.3 GB |
+| whole build, ten `rustc` in parallel | killed at the 14 GB it was given |
+
+`ubuntu-latest` has 16 GB for **everything on the machine at once**, which is why the
+matrix runs two jobs, not three (`RISCV_MAX_PARALLEL=1` serialises it completely), and
+why a heavy recipe works out its own `CARGO_BUILD_JOBS` from `/proc/meminfo` instead of
+taking the core count. Both are guards, not predictions: if a run is killed with
+`signal: 9` in the middle of `Compiling …`, the runner was short of memory, and the
+answer is a bigger one - `RISCV_RUNNER` to a self-hosted host or a hosted runner with
+32 GB - rather than a smaller recipe.
 
 ## Self-hosted runners
 

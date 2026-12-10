@@ -192,6 +192,36 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CRATE_DIR/target}"
 export CARGO_NET_GIT_FETCH_WITH_CLI=true
 export CARGO_NET_RETRY=5
 
+# --- resource budget -------------------------------------------------------------
+# The peak of this build belongs to the compiler, not to the recipe: ~1000 crates, thin
+# LTO across them, and a 275 MB binary. A GitHub-hosted runner has 4 cores and 16 GB
+# shared with the daemon and the page cache, and the first CI run was killed at 21
+# minutes in the middle of codegen - which is what an OOM looks like from inside
+# `docker run`. Three knobs, each chosen for what it costs here rather than in general:
+#
+#   * job count from the memory the container can actually see, halved: the runner is
+#     building a sibling recipe in another container at the same time, so only half of
+#     what /proc/meminfo reports belongs to this build. Measured here: a four-job build
+#     of this recipe peaked at 18.3 GB, of which a single rustc was 6.8 GB, so the
+#     average is about 4.5 GB per job and the budget is 4 GB. 16 GB -> 2 jobs,
+#     32 GB -> 4, 64 GB -> 8; never above the CPU count. CODEX_BUILD_JOBS overrides it
+#     when a runner is known to be tighter or roomier than /proc/meminfo suggests;
+#   * thin LTO off: upstream's release profile turns it on, and the cross-module codegen
+#     it adds is the expensive half of the peak. Cost: a somewhat larger binary - this
+#     recipe already strips, and nothing here measures size;
+#   * debuginfo off: upstream ships `debug = "line-tables-only"`, which is memory and disk
+#     spent on something `-C strip=symbols` then removes.
+mem_mb=$(awk '/MemTotal/ {printf "%d", $2 / 1024; exit}' /proc/meminfo)
+cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)
+jobs=$(( mem_mb / 2 / 4096 ))
+[ "$jobs" -lt 1 ] && jobs=1
+[ "$jobs" -gt "$cpus" ] && jobs=$cpus
+[ -n "${CODEX_BUILD_JOBS:-}" ] && jobs="$CODEX_BUILD_JOBS"
+export CARGO_BUILD_JOBS="$jobs"
+export CARGO_PROFILE_RELEASE_LTO=false
+export CARGO_PROFILE_RELEASE_DEBUG=0
+echo "[build] cargo: $jobs job(s) on $cpus cpu(s), ${mem_mb} MB RAM, thin LTO off, debuginfo off"
+
 mkdir -p "$VENDOR/bin" "$VENDOR/codex-path" "$VENDOR/codex-resources"
 # cargo resolves the workspace upward from the current directory: everything below runs
 # from codex-rs, where the workspace Cargo.toml lives.
