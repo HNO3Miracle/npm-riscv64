@@ -184,25 +184,49 @@ jobs:
       # GITHUB_TOKEN of a fork cannot read a package that was pushed from a laptop
       # into the owner's namespace - that combination turns a public image into
       # "403 Forbidden".
-      - name: Log in to the container registry (only with a token)
+      - name: Log in to the container registry
         if: startsWith(vars.RISCV_IMAGE || 'ghcr.io/', 'ghcr.io/')
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${GHCR_TOKEN:-}" ]; then
+          # Two credentials can work, and they reach different packages:
+          #   GHCR_TOKEN  - a PAT with read:packages. Reads any namespace, including the
+          #                 owner's, so it is what a fork needs.
+          #   GITHUB_TOKEN - the workflow token. Reaches a package when the package
+          #                 inherits this repository's permissions (link the package to
+          #                 the repository, then select the inheritance in package
+          #                 settings). Nothing to configure, and nothing to rotate.
+          token="${GHCR_TOKEN:-}"
+          source="GHCR_TOKEN"
+          if [ -z "$token" ]; then
+            token="${GITHUB_TOKEN:-}"
+            source="GITHUB_TOKEN"
+          fi
+          if [ -z "$token" ]; then
             # Say what this actually means, because the failure it leads to is a plain
-            # "unauthorized" on the pull and looks like a wrong tag: anonymous pulls
-            # work only if the toolchain packages are public.
-            echo "no GHCR_TOKEN secret set: pulling anonymously"
+            # "unauthorized" on the pull and looks like a wrong tag: neither credential
+            # exists, so the pull is anonymous, and anonymous only works for public
+            # packages.
+            echo "no registry credential available: pulling anonymously"
             echo "  this works only when the toolchain packages are public; if they are"
-            echo "  private, add a token with read:packages as the GHCR_TOKEN secret"
+            echo "  private, link the package to this repository and select the inherited"
+            echo "  permissions, or add a token with read:packages as the GHCR_TOKEN secret"
             echo "  (a fork's GITHUB_TOKEN cannot read packages in the owner's namespace)"
             exit 0
           fi
-          # GHCR answers a bulk pull with the credential as a whole - the username is not
-          # checked against the token's owner - so any name works here; the token decides.
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          # GHCR authorizes the credential, not the name - the username is not checked
+          # against the token's owner, so the actor is fine here.
+          if echo "$token" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin; then
+            echo "logged in to ghcr.io with $source"
+            exit 0
+          fi
+          # A failed login must not leave a credential behind: docker never falls back to
+          # anonymous once one exists for a registry, so a stale token would turn even a
+          # public image into "unauthorized". Drop it and continue.
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          echo "::warning::docker login to ghcr.io failed ($source is not valid or lacks read:packages); continuing anonymously"
 
       - name: Pull toolchain images
         run: |

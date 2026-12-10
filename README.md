@@ -204,18 +204,34 @@ variant, before anything is built. Neither image is built on every run: build th
 once, publish them, and let CI pull them.
 
 **Visibility matters more than the pull command.** A public package pulls anonymously,
-and `build.yml` does exactly that when no `GHCR_TOKEN` is set - the log says so, then
-proceeds. A private package does not: the pull fails with a bare `unauthorized`, which
-reads like a wrong tag and is not one. Two things follow:
+and `build.yml` falls back to exactly that when it has no credential - the log says so,
+then proceeds. A private package does not: the pull fails with a bare `unauthorized`,
+which reads like a wrong tag and is not one. Three ways out, in the order to try them:
 
-* if the packages are private, add a token with `read:packages` as the `GHCR_TOKEN`
-  secret **in the repository that runs the workflow**. A fork's own `GITHUB_TOKEN` cannot
-  read packages in the owner's namespace, so a fork needs a PAT; running inside the
-  owning organization can use `${{ secrets.GITHUB_TOKEN }}` with `permissions: packages:
-  read` instead.
-* the username in `docker login` does not have to match the token's owner: GHCR
-  authorizes the credential, not the name. Measured, so nobody has to guess: a token
-  issued for one account pulls fine when `docker login` is told another username.
+* **make the package public.** Public container packages allow anonymous pulls, so
+  nothing else is needed. An organization owner can refuse this - the package setting
+  then says public visibility is unavailable for the organization, and only an owner can
+  change that policy.
+* **link the package to this repository and select the inheritance** (organization
+  Packages tab -> the package -> *Connect repository* -> then, in package settings,
+  choose to inherit the repository's permissions). Workflows in the linked repository
+  then reach the package with `${{ secrets.GITHUB_TOKEN }}` and `packages: read` - no
+  secret to configure and nothing to rotate. Connecting an already-published package
+  does **not** inherit anything by default, so the inheritance has to be selected
+  explicitly. A fork gains nothing from this: its own `GITHUB_TOKEN` still cannot read
+  packages in the owner's namespace.
+* **add `GHCR_TOKEN`** - a PAT with `read:packages` - in the repository that runs the
+  workflow. `build.yml` prefers it and falls back to the workflow token; a fork needs
+  this one.
+
+Two details that cost the most time, both measured rather than assumed:
+
+* the username in `docker login` does not have to match the token's owner - GHCR
+  authorizes the credential, not the name;
+* a *failed* login is worse than no login, because docker never falls back to anonymous
+  once a credential exists for a registry. The step therefore logs out again when
+  `docker login` fails, so a stale secret cannot turn a pullable image into
+  `unauthorized`.
 
 Building the images is a manual run of `toolchain-image.yml` (or a local
 `docker build` + push). The workflow needs `packages: write` to push, so a fork that only
