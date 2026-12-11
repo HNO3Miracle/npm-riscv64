@@ -23,7 +23,7 @@ HELPER = ROOT / "scripts" / "publish_manifest.mjs"
 STUB = """#!/usr/bin/env bash
 set -euo pipefail
 case "$1" in
-  pack) printf '%s' "$STUB_PACK_JSON" ;;
+  pack) if [ -n "${STUB_PACK_FILE:-}" ]; then cat "$STUB_PACK_FILE"; else printf '%s' "$STUB_PACK_JSON"; fi ;;
   *) echo "stub npm: unexpected command $1" >&2; exit 1 ;;
 esac
 """
@@ -80,6 +80,16 @@ class PublishPlanTests(unittest.TestCase):
                 key, _, value = line.partition("=")
                 values[key] = value.strip("'\"")
         return values
+
+    def test_a_package_with_a_very_long_file_list_can_still_be_sized(self):
+        # next 16.5.1 prints more than Node's 1 MiB default for a child's output.
+        report = self.tmp / "pack.json"
+        files = [{"path": "dist/%06d.js" % i, "size": 1, "mode": 420} for i in range(30_000)]
+        report.write_text(json.dumps([{"integrity": "sha512-x==", "size": 200_000, "files": files}]))
+        self.assertGreater(report.stat().st_size, 1024 * 1024)
+        result = self.run_plan(200_000, env={"STUB_PACK_FILE": str(report)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.parse(result.stdout)["P_PACKED_BYTES"], "200000")
 
     def test_an_ordinary_package_keeps_npm_default_plus_its_transfer(self):
         # 200 kB -> 280 kB of body at the assumed 16 kB/s -> 18 s on top of 300 s.

@@ -225,6 +225,10 @@ function runNpm(args, cwd) {
     cwd,
     encoding: "utf8",
     env: process.env,
+    // `npm pack --json` lists every file in the package. Node's default of 1 MiB is not
+    // enough for a large one (next 16.5.1 prints 1.16 MB): the child is killed, status
+    // is null and stderr is empty, which surfaced as a bare "npm pack failed".
+    maxBuffer: 256 * 1024 * 1024,
   });
   return { status: result.status, stdout: result.stdout || "", stderr: result.stderr || "" };
 }
