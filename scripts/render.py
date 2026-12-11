@@ -592,12 +592,22 @@ def _publish_order(entries: list[dict]) -> list[dict]:
 
 
 def generate_publish(
-    stat: dict, target: rl.Target, artifact_glob: str, recipe_dir: Path
+    stat: dict,
+    target: rl.Target,
+    artifact_glob: str,
+    recipe_dir: Path,
+    variant: str = rl.DEFAULT_VARIANT,
 ) -> str:
     """Generate the host-side publish step.
 
     ``artifact_glob`` is unused here on purpose: the build stages what it produces
     into the source tree, so publishing never moves binaries around.
+
+    ``variant`` is the ABI this job builds. A multi-variant recipe publishes one package
+    per ABI from a single `publish` step, but a build job only holds the artifacts of the
+    ABI it built - the publish job merges every variant's tree afterwards (D43/A1). The
+    rendered step therefore records which ABI it is running for, so a dry run in a build
+    job can skip the packages that belong to the other one instead of calling them missing.
 
     Two kinds of publish source exist (see .dsh/plan.md D33):
 
@@ -638,6 +648,7 @@ def generate_publish(
     template = template.replace("@@AUTH@@", "\n".join(auth_lines))
     template = template.replace("@@SPECS@@", "\n\n".join(spec_blocks))
     template = template.replace("@@IDENT@@", str(target.ident))
+    template = template.replace("@@RUN_ABI@@", str(variant))
     return template
 
 
@@ -922,7 +933,9 @@ def build_variables(
     if "patch" not in scripts and layers.patches:
         scripts["patch"] = generate_patch(layers.patches, recipe_dir)
     if "publish" not in scripts:
-        scripts["publish"] = generate_publish(stat, target, artifact_glob, recipe_dir)
+        scripts["publish"] = generate_publish(
+            stat, target, artifact_glob, recipe_dir, variant
+        )
 
     return variables, scripts
 

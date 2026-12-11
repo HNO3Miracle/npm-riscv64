@@ -345,6 +345,14 @@ missing overlay source, a stale `base.integrity` or a manifest the recipe cannot
 therefore fails in review. Nothing is uploaded and no publish report is written - the
 report states what a registry serves, and a dry run has asked none anything.
 
+A recipe that builds two ABIs publishes one package per ABI from that one step, while a
+build job holds only the artifacts of the ABI it built (the merged tree exists only in
+the publish job, §7). The rendered step therefore records which ABI it is running for,
+and a dry run skips the package that belongs to the *other* ABI, saying so
+(`skip: … is the musl package, this job built glibc`). Every ABI's package is still
+assembled - and checked - by the job that built it, and a real publish never skips:
+there the tree holds both halves, and a missing directory is a failure.
+
 ### 6.2 The manifest (`manifest_shape`)
 
 | shape | behaviour |

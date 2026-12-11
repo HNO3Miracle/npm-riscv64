@@ -4,6 +4,12 @@ set -euo pipefail
 # riscv64 emulation, and it keeps token handling straightforward.
 REPO_ROOT="$(pwd)"
 SRC_DIR="${SRC_DIR:-src}"
+# The ABI this job built, baked in at render time. A recipe that builds two of them
+# publishes one package per ABI from this single step, but a build job holds only the
+# artifacts of its own ABI - the publish job merges every variant's tree afterwards
+# (D43/A1). Knowing which half it has is what lets a dry run below tell "the other ABI's
+# package" apart from "a package this build failed to produce".
+RUN_ABI="glibc"
 # The manifest helper travels next to this script, so no path comes from the workflow.
 STEPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export NPM_CONFIG_USERCONFIG="$REPO_ROOT/.npmrc.publish"
@@ -109,6 +115,14 @@ publish_pkg() {
     publish_dir="$work_dir/pkg"
   else
     publish_dir="$SRC_DIR/$P_DIR"
+    if [ ! -d "$publish_dir" ] && [ "${PUBLISH_DRY_RUN:-}" = "1" ] \
+      && [ -n "${P_LIBC:-}" ] && [ "${P_LIBC}" != "${RUN_ABI}" ]; then
+      # Not a failure in a dry run: this entry is the package of the *other* ABI, and
+      # the job that builds that ABI assembles - and checks - it there. The upload path
+      # never skips anything: it runs on the merged tree, where every ABI is present.
+      log "skip: $P_NAME@$P_VERSION is the $P_LIBC package, this job built $RUN_ABI"
+      return 0
+    fi
     [ -d "$publish_dir" ] || {
       log "missing package directory: $publish_dir"
       return 1

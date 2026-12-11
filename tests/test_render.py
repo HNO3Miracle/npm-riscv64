@@ -1111,6 +1111,117 @@ esac
                         "the switch leaked into the real path: %s" % result.stdout[-500:])
 
 
+class PublishDryRunVariantTests(unittest.TestCase):
+    """A build job holds only the ABI it built; the dry run has to know that.
+
+    rolldown publishes one binding package per ABI from a single publish step, while the
+    glibc job's tree has no `out/binding-musl` - so a dry run that called every absent
+    directory a failure made both variants red on a healthy build (the merged publish job
+    is the only place both halves exist). The skip is scoped to the other ABI's package:
+    the same absence for the ABI this job *did* build stays a failure, and a real publish
+    never skips anything.
+    """
+
+    STUB_NPM = PublishDryRunTests.STUB_NPM
+
+    def _workspace(self, variant: str):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        recipe_dir = root / "packages/demo/1.0.0"
+        recipe_dir.mkdir(parents=True)
+        template = recipe_dir / "templates" / "package.json"
+        template.parent.mkdir(parents=True)
+        template.write_text(
+            json.dumps({"name": "{{name}}", "version": "{{version}}", "main": "x.node"}),
+            encoding="utf-8",
+        )
+        entries = []
+        for libc, package in (("glibc", "gnu"), ("musl", "musl")):
+            entries.append({
+                "role": "binding", "name": "@demo/binding-%s" % package,
+                "version": "1.0.0", "dir": "out/binding-" + libc, "os": "linux",
+                "cpu": "riscv64", "libc": libc, "main": "x.node",
+                "manifest_shape": "template",
+                "manifest_template": "templates/package.json",
+                "registry": "https://registry.example.net/repository/npm-local",
+                "token_env": "NODE_AUTH_TOKEN",
+            })
+        recipe = {
+            "upstream": {"repo": "https://github.com/example/demo", "ref": "v1.0.0"},
+            "artifacts": {"path": "*.node"},
+            "npm_publish": entries,
+        }
+        target = rl.Target(pkg="demo", ver="1.0.0", path=recipe_dir)
+        script = render.generate_publish(
+            recipe, target, "*.node", recipe_dir, variant=variant
+        )
+        steps = root / "steps"
+        steps.mkdir()
+        (steps / "publish.sh").write_text(script, encoding="utf-8")
+        shutil.copy(REPO_ROOT / "scripts" / "publish_manifest.mjs", steps / "manifest.mjs")
+        # The glibc job's tree: its own ABI only.
+        package = root / "src" / "out" / "binding-glibc"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": "@demo/binding-gnu", "version": "1.0.0", "main": "x.node"}) + "\n",
+            encoding="utf-8",
+        )
+        (package / "x.node").write_text("elf\n", encoding="utf-8")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "npm"
+        stub.write_text(self.STUB_NPM, encoding="utf-8")
+        stub.chmod(0o755)
+        return root, bin_dir
+
+    def _run(self, root, bin_dir, extra_env=None):
+        env = {
+            "PATH": "%s:%s" % (bin_dir, os.environ.get("PATH", "")),
+            "HOME": str(root / "home"),
+            "SRC_DIR": "src",
+            "STUB_PACK_JSON": json.dumps({"demo": {
+                "name": "demo", "version": "1.0.0", "filename": "demo-1.0.0.tgz",
+                "integrity": "sha512-" + "A" * 64, "shasum": "a" * 40,
+                "size": 1234, "unpackedSize": 4096, "files": [{"path": "x.node"}],
+            }}),
+            "STUB_VIEW_JSON": json.dumps({
+                "name": "demo", "version": "1.0.0",
+                "dist": {"integrity": "sha512-" + "A" * 64,
+                         "tarball": "https://registry.example.net/demo-1.0.0.tgz"},
+            }),
+            "STUB_PUBLISH_MARKER": str(root / "publish-was-called"),
+        }
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["bash", "steps/publish.sh"], cwd=root, env=env,
+            capture_output=True, text=True,
+        )
+
+    def test_the_other_abis_package_is_only_skipped_in_a_dry_run(self):
+        root, bin_dir = self._workspace("glibc")
+        result = self._run(root, bin_dir, {"PUBLISH_DRY_RUN": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skip: @demo/binding-musl@1.0.0 is the musl package, this job built glibc",
+                      result.stdout)
+        # The ABI this job built was still assembled, so the skip did not swallow the gate.
+        self.assertIn("dry run: @demo/binding-gnu@1.0.0 assembled", result.stdout)
+        self.assertFalse((root / "publish-was-called").exists())
+
+    def test_the_abi_this_job_built_still_fails_when_it_is_missing(self):
+        root, bin_dir = self._workspace("musl")
+        result = self._run(root, bin_dir, {"PUBLISH_DRY_RUN": "1"})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("missing package directory: src/out/binding-musl", result.stdout)
+
+    def test_a_real_publish_never_skips_a_missing_abi(self):
+        # On the merged tree every ABI is present; if one is not, the upload must stop
+        # rather than publish half a recipe.
+        root, bin_dir = self._workspace("musl")
+        result = self._run(root, bin_dir)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("missing package directory: src/out/binding-musl", result.stdout)
+
+
 class PublishDryRunWiringTests(unittest.TestCase):
     """The rendered action has to carry the dry run, for every recipe.
 
