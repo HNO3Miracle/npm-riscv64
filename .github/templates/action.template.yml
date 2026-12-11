@@ -302,7 +302,7 @@ runs:
           "$image" bash "/w/{{steps.dir}}/steps/test.sh"
 {{/if}}
 
-    # 5/5 - publish: runs on the host, no emulation needed to move files and
+    # 5/6 - publish: runs on the host, no emulation needed to move files and
     # talk to a registry.
     # Publish-only means "deliver the tree the cache holds". Without that tree there is
     # nothing to deliver, and publishing a half-fetched workspace would ship the wrong
@@ -322,3 +322,17 @@ runs:
       run: |
         set -euo pipefail
         bash "{{steps.dir}}/steps/publish.sh"
+
+    # Below the publishing job's step, and only when this run is not allowed to publish:
+    # the pull request assembles every package this recipe would upload and stops short
+    # of the upload. Everything that used to fail only after a merge - a base tarball
+    # whose integrity no longer matches, an overlay source the build did not produce, a
+    # manifest the recipe cannot shape - fails here, while the change is still a change.
+    # It writes no publish report: the report states what a registry serves, and nothing
+    # was asked of one.
+    - name: publish (dry run)
+      if: inputs.publish != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        PUBLISH_DRY_RUN=1 bash "{{steps.dir}}/steps/publish.sh"

@@ -112,6 +112,18 @@ publish_pkg() {
   fetch_retries="$P_FETCH_RETRIES"
   log "upload $packed_bytes bytes, fetch timeout ${fetch_timeout}ms"
 
+  # Everything above is what can go wrong before the registry is involved: the base
+  # tarball and its integrity, the overlay sources, the manifest, the packed size. A
+  # dry run stops here - on purpose. A pull request runs this step, so a recipe whose
+  # publish step cannot assemble its own package fails in review instead of after the
+  # merge, where the only run allowed to publish finds it (a `overlay source missing`
+  # once cost exactly that). Nothing is uploaded and no report is written: the report
+  # states what the registry serves, and a dry run has not asked it anything.
+  if [ "${PUBLISH_DRY_RUN:-}" = "1" ]; then
+    log "dry run: $P_NAME@$P_VERSION assembled ($packed_bytes bytes), nothing uploaded"
+    return 0
+  fi
+
   # Publish, then read the registry answer instead of trusting a lookup: a registry
   # that proxies or groups another one also serves upstream versions of the same
   # name, so "npm view <name>@<version>" would call our own package published and

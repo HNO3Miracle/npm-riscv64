@@ -350,6 +350,18 @@ class PhysicalTemplateTests(unittest.TestCase):
         head = render_step[: render_step.index("python3 scripts/render.py")]
         self.assertIn("physical_claim.py", head)
 
+    def test_a_failing_build_leg_does_not_stop_the_other_recipes_publishing(self):
+        # Publishing is one job per recipe, and it used to be gated on `success()` by
+        # GitHub's implicit rule: one recipe failing its build skipped the whole job, so
+        # a broken recipe also withheld the healthy ones. `always()` is what makes the
+        # job per-recipe; the leg that has no tree still fails loudly on its own.
+        build = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        job = build[build.index("\n  publish:\n"):]
+        head = job[: job.index("    steps:")]
+        self.assertIn("needs: [detect, build]", head)
+        self.assertIn("always()", head.split("if:", 1)[1])
+        self.assertIn("needs.detect.outputs.publish == 'true'", head)
+
     def test_a_verify_step_without_physical_config_is_refused(self):
         stat = STAT_WITH_PHYSICAL.format(name="@demo/demo", ver="1.0.0").replace(
             "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n",
@@ -1248,12 +1260,20 @@ class RealRecipeTests(unittest.TestCase):
 
     def test_the_verification_does_not_reach_into_the_build_tree(self):
         # A hardware run installs what consumers install; reading ../src would verify
-        # something nobody can get from a registry.
+        # something nobody can get from a registry. What the snippet may read is what the
+        # hardware wrapper exported before calling it: PHYSICAL_WORK (the scratch tree) or
+        # PHYSICAL_CONSUMER (the install tree inside it). Requiring one specific name
+        # failed bun, whose snippet only needs the consumer tree - the rule is "reads a
+        # path the wrapper owns", not "reads the one path the first recipes used".
+        provided = ("PHYSICAL_WORK", "PHYSICAL_CONSUMER", "PHYSICAL_PKG", "PHYSICAL_VER")
         for pkg, ver, recipe in self.PACKAGES:
             text = read(recipe / "commands" / "verify")
             with self.subTest(recipe=str(recipe.relative_to(ROOT))):
                 self.assertNotIn("../src", text)
-                self.assertIn("PHYSICAL_WORK", text)
+                self.assertTrue(
+                    any(name in text for name in provided),
+                    "the verify snippet reads nothing the hardware wrapper provides",
+                )
 
 
 if __name__ == "__main__":

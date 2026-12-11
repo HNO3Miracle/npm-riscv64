@@ -990,6 +990,156 @@ class PublishSourceTests(unittest.TestCase):
         self.assertIn("@demo/binding-linux-riscv64-gnu", spec["readme_text"])
 
 
+class PublishDryRunTests(unittest.TestCase):
+    """The publish step, run by a pull request, must not reach the registry.
+
+    `overlay source missing: src/install.js` was found by the only run allowed to
+    publish - after the merge. The step now runs on every pull request with
+    PUBLISH_DRY_RUN=1: everything that can fail before the upload happens (the base
+    tarball and its integrity, the overlay sources, the manifest, the packed size) and
+    the upload does not. This test drives the rendered script itself, so the switch is
+    proven where it is used rather than by grepping for it.
+    """
+
+    # `pack --dry-run --json` in npm >= 11 answers one object keyed by package name, and
+    # that is the shape the helper reads; `view` is what the read-back assertion asks.
+    STUB_NPM = """#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  pack)
+    printf '%s' "${STUB_PACK_JSON:?}"
+    ;;
+  publish)
+    : > "${STUB_PUBLISH_MARKER:?}"
+    echo "+ published"
+    ;;
+  view)
+    printf '%s' "${STUB_VIEW_JSON:?}"
+    ;;
+  *) echo "stub npm: unexpected command $1" >&2; exit 1 ;;
+esac
+"""
+
+    def _workspace(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        recipe_dir = root / "packages/demo/1.0.0"
+        recipe_dir.mkdir(parents=True)
+        files = {"templates/package.json": json.dumps({
+            "name": "{{name}}", "version": "{{version}}", "main": "index.js",
+        })}
+        for relative, content in files.items():
+            path = recipe_dir / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        recipe = {
+            "upstream": {"repo": "https://github.com/example/demo", "ref": "v1.0.0"},
+            "artifacts": {"path": "*.node"},
+            "npm_publish": [{
+                "role": "main", "name": "demo", "version": "1.0.0", "dir": "out/demo",
+                "manifest_shape": "template",
+                "manifest_template": "templates/package.json",
+                "registry": "https://registry.example.net/repository/npm-local",
+                "token_env": "NODE_AUTH_TOKEN",
+            }],
+        }
+        target = rl.Target(pkg="demo", ver="1.0.0", path=recipe_dir)
+        script = render.generate_publish(recipe, target, "*.node", recipe_dir)
+        steps = root / "steps"
+        steps.mkdir()
+        (steps / "publish.sh").write_text(script, encoding="utf-8")
+        shutil.copy(REPO_ROOT / "scripts" / "publish_manifest.mjs", steps / "manifest.mjs")
+        # The package the build would have produced.
+        package = root / "src" / "out" / "demo"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": "demo", "version": "1.0.0", "main": "index.js"}) + "\n",
+            encoding="utf-8",
+        )
+        (package / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+        # A stub npm: `pack --dry-run` answers like npm's --json output, `publish`
+        # records that it was called.
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "npm"
+        stub.write_text(self.STUB_NPM, encoding="utf-8")
+        stub.chmod(0o755)
+        return root, bin_dir, recipe_dir
+
+    def _run(self, root, bin_dir, recipe_dir, extra_env=None):
+        env = {
+            "PATH": "%s:%s" % (bin_dir, os.environ.get("PATH", "")),
+            "HOME": str(root / "home"),
+            "SRC_DIR": "src",
+            "STUB_PACK_JSON": json.dumps({"demo": {
+                "name": "demo", "version": "1.0.0", "filename": "demo-1.0.0.tgz",
+                "integrity": "sha512-" + "A" * 64, "shasum": "a" * 40,
+                "size": 1234, "unpackedSize": 4096, "files": [{"path": "index.js"}],
+            }}),
+            "STUB_VIEW_JSON": json.dumps({
+                "name": "demo", "version": "1.0.0",
+                "dist": {"integrity": "sha512-" + "A" * 64,
+                         "tarball": "https://registry.example.net/demo-1.0.0.tgz"},
+            }),
+            "STUB_PUBLISH_MARKER": str(root / "publish-was-called"),
+            "RECIPE_ROOT": str(recipe_dir),
+        }
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["bash", "steps/publish.sh"], cwd=root, env=env,
+            capture_output=True, text=True,
+        )
+
+    def test_dry_run_assembles_the_package_and_upload_nothing(self):
+        root, bin_dir, recipe_dir = self._workspace()
+        result = self._run(root, bin_dir, recipe_dir, {"PUBLISH_DRY_RUN": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("dry run: demo@1.0.0 assembled", result.stdout)
+        self.assertIn("nothing uploaded", result.stdout)
+        self.assertFalse((root / "publish-was-called").exists(),
+                         "a dry run reached npm publish")
+        self.assertFalse((root / "publish-reports").exists(),
+                         "a dry run wrote a publish report; the report is about a registry")
+
+    def test_a_real_run_still_publishes(self):
+        # The same workspace without the switch: the stub npm sees `publish`, so the
+        # test above proves the switch and not a broken script.
+        root, bin_dir, recipe_dir = self._workspace()
+        result = self._run(root, bin_dir, recipe_dir)
+        self.assertIn("publish", result.stdout.lower())
+        self.assertTrue((root / "publish-was-called").exists(),
+                        "the switch leaked into the real path: %s" % result.stdout[-500:])
+
+
+class PublishDryRunWiringTests(unittest.TestCase):
+    """The rendered action has to carry the dry run, for every recipe.
+
+    The step is worth nothing if a template edit drops it, and nothing in the publish
+    tests above would notice: they drive the script, not the action around it.
+    """
+
+    def test_every_rendered_action_runs_the_publish_step_without_the_upload(self):
+        for pkg, ver in (("bufferutil", "4.2.0"), ("rolldown", "1.3.3")):
+            root = REPO_ROOT / "packages" / pkg / ver
+            target = rl.Target(pkg=pkg, ver=ver, path=root)
+            rendered, _ = render.render_target(
+                REPO_ROOT / "packages", pkg, ver,
+                REPO_ROOT / ".github" / "templates" / "action.template.yml", {},
+            )
+            with self.subTest(recipe="%s@%s" % (pkg, ver)):
+                self.assertIn("name: publish (dry run)", rendered)
+                # It must stand exactly where publishing is *not* allowed.
+                block = rendered[rendered.index("name: publish (dry run)"):]
+                block = block[: block.index("run: |")]
+                self.assertIn("inputs.publish != 'true'", block)
+                self.assertIn("PUBLISH_DRY_RUN=1", rendered)
+                # And the real publish must still be the only one that uploads.
+                publish = rendered[rendered.index("- name: publish\n"):]
+                publish = publish[: publish.index("name: publish (dry run)")]
+                self.assertIn("inputs.publish == 'true'", publish)
+                self.assertNotIn("PUBLISH_DRY_RUN", publish)
+
+
 class PlatformVersionTests(unittest.TestCase):
     """Same name, suffixed versions, and npm: aliases (CX4/CX10).
 

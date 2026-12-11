@@ -318,9 +318,32 @@ recipes gets exactly what npmjs.org would have served.
   republished without rebuilding the other platforms: the recipe never had them in
   the first place, and a source tree cannot reproduce them.
 
+An `overlay` entry names the path **inside** the published package, and the build has
+to leave the file at that path in the build tree (§3). When the two differ - the
+artifact is staged under `out/` because that is where this recipe keeps its output,
+while the package needs it at its root - the entry is `staged-path:published-path`:
+
+```yaml
+overlay:
+  - out/bun/install.js:install.js    # the build staged it; upstream's tarball wants it
+                                     # at install.js, next to upstream's own one
+```
+
 Downloading the base inside the publish step, rather than in `fetch`, is deliberate:
 the publish side never influences the build key (§9), so a recipe can switch its
 publish shape - or fix its integrity hash - without invalidating every cached build.
+
+### 6.5 The dry run: a pull request assembles, only a merge uploads
+
+The publish step has two halves - assembling the package (base tarball and its
+integrity, overlay sources, manifest, packed size) and handing it to a registry. The
+first half is what a recipe can get wrong, and it used to be exercised only by the one
+run that is allowed to publish: after the merge. Every other run now runs the step with
+`PUBLISH_DRY_RUN=1` (§8, the action's `publish (dry run)` step), which stops after the
+assembly and logs `dry run: <name>@<version> assembled (N bytes), nothing uploaded`. A
+missing overlay source, a stale `base.integrity` or a manifest the recipe cannot shape
+therefore fails in review. Nothing is uploaded and no publish report is written - the
+report states what a registry serves, and a dry run has asked none anything.
 
 ### 6.2 The manifest (`manifest_shape`)
 

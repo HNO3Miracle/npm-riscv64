@@ -363,8 +363,11 @@ Setup, in order:
 
 What a run does:
 
-* **pull request** - detect, fetch, patch, build, test. No publishing: the merge is the
-  approval gate (D5).
+* **pull request** - detect, fetch, patch, build, test, and *assemble* every package the
+  recipe would publish without uploading it (`publish (dry run)`, `PUBLISH_DRY_RUN=1`).
+  No publishing: the merge is the approval gate (D5), and a recipe whose publish step
+  cannot even assemble its package (a base tarball whose integrity moved, an overlay
+  source the build does not produce, a manifest it cannot shape) fails in review.
 * **push to `main`** - the same, plus publishing. A recipe whose artifact did not change
   but whose publish step did is delivered again from the cached tree, without rebuilding.
 * **`workflow_dispatch` with `republish`** - publish every recipe from the cached trees

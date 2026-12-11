@@ -414,7 +414,14 @@ jobs:
   publish:
     name: publish (${{ matrix.publish.slug }})
     needs: [detect, build]
-    if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
+    # always() is deliberate: with GitHub's implicit success() guard, one failing build
+    # leg skipped this job entirely, so a recipe that broke - codex, when its build was
+    # killed for memory - also stopped every *other* recipe from being delivered. Each
+    # leg here works from its own recipe's tree, which a failed build does not upload (the
+    # pack step is unconditional but runs after the build step, so a failed leg has no
+    # tree), so a broken recipe still fails loudly at "no build tree was uploaded" while
+    # the healthy ones publish. detect is still required: its outputs say what to publish.
+    if: always() && needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
     runs-on: ${{ vars.RISCV_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
