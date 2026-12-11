@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Proves that the *published* rolldown wrapper works on real riscv64 hardware.
+#
+# The emulated test step runs upstream's bundle cases against the built workspace. This
+# step asks the consumer's question instead (.dsh/plan.md D41): after `npm install
+# rolldown` from the registry we publish to, does npm pull the riscv64 binding through
+# optionalDependencies, does the wrapper's loader find it, and does bundling actually
+# run on this CPU - with no workspace, no pnpm store and no build directory?
+#
+# Two properties of upstream's layout are part of the check, not incidental: the
+# wrapper must carry no .node file (a binary inside it would be published for every
+# CPU), and the binding must arrive as its own package.
+#
+# Inputs come from the generated wrapper (scripts/physical_template.sh):
+# PHYSICAL_CONSUMER holds the consumer project npm installed into. Facts and checks go
+# back through physical_fact / physical_check.
+set -euo pipefail
+
+consumer="${PHYSICAL_CONSUMER:?physical.sh sets PHYSICAL_CONSUMER}"
+pkg=rolldown
+pkg_dir="$consumer/node_modules/$pkg"
+[ -d "$pkg_dir" ] || {
+  echo "ERROR: $pkg is not installed in $consumer" >&2
+  exit 13
+}
+
+cat >"$PHYSICAL_WORK/verify.js" <<'JS'
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const consumer = process.env.PHYSICAL_CONSUMER;
+const emit = (kind, ...fields) => process.stdout.write([kind, ...fields].join('\t') + '\n');
+
+const pkgDir = path.join(consumer, 'node_modules', 'rolldown');
+
+// 1. The wrapper is JavaScript only. Upstream ships the binary as its own package, and
+//    a .node inside the wrapper would be offered to every CPU.
+const wrapperFiles = fs.readdirSync(pkgDir, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.node'));
+assert.deepStrictEqual(
+  wrapperFiles.map((entry) => entry.name),
+  [],
+  'the wrapper must not ship a .node file'
+);
+emit('check', 'wrapper-is-javascript', 'ok', 'no .node file inside the wrapper');
+
+// 2. The binding arrives because the wrapper lists it as an optional dependency - that
+//    is how a consumer on this platform gets a binary at all. napi-rs spells the ABI
+//    `gnu`/`musl`, and which one this runner gets is decided by npm matching the host's
+//    libc: the recipe says which ABI the run verifies (PHYSICAL_VARIANTS), so the
+//    expected package name follows from it instead of being written down twice.
+const abi = ({ glibc: 'gnu', musl: 'musl' })[
+  (process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0]
+];
+assert.ok(abi, `unknown ABI in PHYSICAL_VARIANTS: ${process.env.PHYSICAL_VARIANTS}`);
+const bindingName = `@rolldown/binding-linux-riscv64-${abi}`;
+const bindingDir = path.join(consumer, 'node_modules', ...bindingName.split('/'));
+assert.ok(
+  fs.existsSync(bindingDir),
+  `npm did not install ${bindingName}: optionalDependencies did not resolve`
+);
+const bindingFile = fs.readdirSync(bindingDir).filter((name) => name.endsWith('.node'));
+assert.strictEqual(
+  bindingFile.length,
+  1,
+  `expected exactly one .node in ${bindingName}, found ${bindingFile.length}`
+);
+const binding = path.join(bindingDir, bindingFile[0]);
+emit('fact', 'binding', binding);
+emit('check', 'binding-package', 'ok', `${bindingName} installed with ${bindingFile[0]}`);
+
+// 3. Run it: the loader resolves the platform package, the binding loads, and a bundle
+//    is produced. This is the part no amount of file inspection can substitute for.
+const entry = path.join(consumer, 'entry.js');
+fs.writeFileSync(entry, 'export const answer = 42;\n');
+(async () => {
+  const { rolldown } = require(pkgDir);
+  assert.strictEqual(typeof rolldown, 'function', 'the wrapper must export rolldown');
+  const bundle = await rolldown({ input: entry });
+  const { output } = await bundle.generate({ format: 'es' });
+  assert.ok(output.length > 0, 'bundling produced no output');
+  const code = output.map((chunk) => chunk.code).join('\n');
+  assert.ok(code.includes('42'), `the bundle lost the source value: ${code}`);
+  emit('check', 'bundle', 'ok', `${output.length} chunk(s), ${code.length} bytes, value preserved`);
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+JS
+
+out="$PHYSICAL_WORK/verify.out"
+err="$PHYSICAL_WORK/verify.err"
+rc=0
+node "$PHYSICAL_WORK/verify.js" "$pkg_dir" >"$out" 2>"$err" || rc=$?
+
+binding=""
+while IFS=$'\t' read -r kind a b c; do
+  case "$kind" in
+    fact)
+      physical_fact "$a" "$b"
+      if [ "$a" = "binding" ]; then
+        binding="$b"
+      fi
+      ;;
+    check) physical_check "$a" "$b" "$c" ;;
+  esac
+done <"$out"
+
+if [ "$rc" -ne 0 ]; then
+  sed -e 's/^/  /' "$err" >&2
+  echo "ERROR: $pkg does not run on this hardware" >&2
+  exit 14
+fi
+
+if [ -z "$binding" ]; then
+  echo "ERROR: the binding path was not reported" >&2
+  exit 14
+fi
+physical_elf "$binding" || exit 14
+
+# Only one ABI can be *executed* here - this machine provides one C library, and the
+# wrapper reports the other as not verified. The other platform package is still
+# installed (both are optional dependencies and npm installs the one whose libc
+# matches, so it usually is *not*), and what can be checked without executing it is
+# presence and architecture. A package that shipped one binding while the wrapper
+# promises two must not pass this run unnoticed.
+executed_abi="$(basename "$binding")"
+case "$executed_abi" in
+  *-gnu.node) executed_abi="gnu" ;;
+  *-musl.node) executed_abi="musl" ;;
+esac
+for abi in gnu musl; do
+  companion="$consumer/node_modules/@rolldown/binding-linux-riscv64-$abi/rolldown-binding.linux-riscv64-$abi.node"
+  [ -f "$companion" ] || {
+    # Not installed is the normal case for the other ABI: npm skipped it because this
+    # host does not match its libc. Recorded, so the report does not read as a check
+    # that ran.
+    physical_check "companion-$abi" unknown "not installed here (optional dependency for the other libc)"
+    continue
+  }
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    physical_fact "not_executed_$abi" "$companion"
+    echo "[verify] $abi binding present; execution is out of scope on this runner"
+  fi
+done
+
+# Vite, the consumer this version exists for: vite@8.4.2 depends on rolldown ~1.4.0, and
+# on riscv64 it cannot bundle anything without the binding above. The check installs
+# vite from the same registry and builds a small app with it - TypeScript (rolldown's
+# path) and CSS (lightningcss's path, a separate recipe). rolldown is pinned to the
+# version under test, so a newer 1.4.x arriving through the group cannot stand in for it.
+#
+# Only the TypeScript build can fail this run. The CSS half depends on lightningcss's
+# riscv64 binding, which another recipe publishes; when that is missing the check says
+# so as "unknown" instead of blaming rolldown.
+VITE_VERSION="8.4.2"
+vite_dir="$PHYSICAL_WORK/vite"
+rm -rf "$vite_dir"
+mkdir -p "$vite_dir/src"
+rolldown_version="$(node -p "require('$pkg_dir/package.json').version")"
+cat >"$vite_dir/package.json" <<JSON
+{
+  "name": "rolldown-physical-vite",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "vite": "$VITE_VERSION" },
+  "overrides": { "rolldown": "$rolldown_version" }
+}
+JSON
+cat >"$vite_dir/index.html" <<'HTML'
+<!doctype html>
+<html>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
+HTML
+printf 'export const greet = (name: string): string => `hello from ${name}`;\n' >"$vite_dir/src/lib.ts"
+printf 'import { greet } from "./lib";\ndocument.querySelector("#app")!.textContent = greet("riscv64");\n' >"$vite_dir/src/main.ts"
+
+if ! (cd "$vite_dir" && npm install --no-audit --no-fund --no-package-lock --ignore-scripts \
+       --registry "${PHYSICAL_REGISTRY:?}" >"$PHYSICAL_WORK/vite-install.log" 2>&1); then
+  sed -e 's/^/  /' "$PHYSICAL_WORK/vite-install.log" | tail -20 >&2
+  physical_check vite-build unknown "vite@$VITE_VERSION could not be installed from the registry"
+  exit 0
+fi
+
+if ! (cd "$vite_dir" && ./node_modules/.bin/vite build --logLevel warn) >"$PHYSICAL_WORK/vite-build.log" 2>&1; then
+  sed -e 's/^/  /' "$PHYSICAL_WORK/vite-build.log" >&2
+  physical_check vite-build error "vite@$VITE_VERSION cannot build a TypeScript app with rolldown@$rolldown_version"
+  exit 14
+fi
+if ! grep -qs "hello from " "$vite_dir"/dist/assets/*.js; then
+  physical_check vite-build error "the vite bundle lost the source string"
+  exit 14
+fi
+physical_check vite-build ok "vite@$VITE_VERSION bundled TypeScript with rolldown@$rolldown_version"
+
+# The CSS half: vite minifies CSS with lightningcss, and the prefix it adds for older
+# Safari is lightningcss's own output, so its presence means the binding really ran.
+printf '.a { display: flex; user-select: none }\n' >"$vite_dir/src/style.css"
+printf 'import "./style.css";\n' >>"$vite_dir/src/main.ts"
+rm -rf "$vite_dir/dist"
+if (cd "$vite_dir" && ./node_modules/.bin/vite build --logLevel warn) >"$PHYSICAL_WORK/vite-css.log" 2>&1 \
+   && grep -qs -- "-webkit-user-select:none" "$vite_dir"/dist/assets/*.css; then
+  physical_check vite-css ok "vite minified CSS through lightningcss"
+elif grep -qs "lightningcss" "$PHYSICAL_WORK/vite-css.log"; then
+  physical_check vite-css unknown "lightningcss has no usable riscv64 binding in this registry (packages/lightningcss publishes it)"
+else
+  sed -e 's/^/  /' "$PHYSICAL_WORK/vite-css.log" >&2
+  physical_check vite-css error "vite failed on CSS for a reason other than lightningcss"
+  exit 14
+fi
