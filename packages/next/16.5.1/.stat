@@ -1,0 +1,100 @@
+# Metadata for next 16.5.1 (see docs/recipe-spec.md) - this is the Turbopack recipe.
+#
+# Turbopack has no npm package of its own: it is compiled into next-swc, the one native
+# addon of Next.js (crates/next-napi-bindings, which links Turbopack, Next's SWC
+# transforms and its minifier into a single .node). Upstream publishes that addon as
+# one platform package per target, "@next/swc-<platform>", and "next" lists them as
+# optional dependencies. None of them is riscv64 (napi.targets in packages/next-swc
+# names ten targets), and @next/swc-linux-riscv64-gnu does not exist on npm at all.
+#
+# On riscv64 the published next falls back to the Wasm build of next-swc
+# (@next/swc-wasm-nodejs, downloaded at run time), which has no Turbopack: `next build`
+# - Turbopack by default in 16 - stops with "Turbopack is not supported on this platform
+# (linux/riscv64) because native bindings are not available" (measured on the K3).
+# `next build --webpack` is the only way left, and that is not what a Next.js 16
+# project runs.
+#
+# So the recipe does three things:
+#   1. builds next-swc for riscv64, per C library, and publishes it under the name the
+#      loader looks for (@next/swc-linux-riscv64-gnu / -musl);
+#   2. republishes the "next" wrapper with those two optional dependencies;
+#   3. adds riscv64 to the wrapper's allow-list of native platforms (commands/fetch),
+#      because the loader consults that list before it requires anything - without the
+#      edit the binding would install and never load.
+#
+# The published names stay upstream's on purpose: a consumer resolving from a registry
+# that carries this recipe gets Turbopack from a plain `npm i next`.
+upstream:
+  repo: https://github.com/vercel/next.js
+  ref: v16.5.1
+
+# Cross-built: the workspace is the largest in this repository (thin LTO, one codegen
+# unit per crate), and under qemu it does not finish. Only the test step runs on riscv64.
+toolchain: cross
+
+variants: [glibc, musl]
+artifacts:
+  glibc: out/binding-glibc/*.node
+  musl: out/binding-musl/*.node
+
+npm_publish:
+  - role: binding
+    name: "@next/swc-linux-riscv64-gnu"
+    version: 16.5.1
+    dir: out/binding-glibc
+    os: linux
+    cpu: riscv64
+    libc: glibc
+    main: next-swc.linux-riscv64-gnu.node
+    engines:
+      node: ">= 10"
+    # Upstream's platform manifests come from crates/next-napi-bindings/npm/<platform>/;
+    # the template mirrors the linux-arm64-gnu one field for field, except
+    # repository.directory, which would name a directory upstream does not have.
+    manifest_shape: template
+    manifest_template: templates/package.json
+    readme: templates/README.md
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  - role: binding
+    name: "@next/swc-linux-riscv64-musl"
+    version: 16.5.1
+    dir: out/binding-musl
+    os: linux
+    cpu: riscv64
+    libc: musl
+    main: next-swc.linux-riscv64-musl.node
+    engines:
+      node: ">= 10"
+    manifest_shape: template
+    manifest_template: templates/package.json
+    readme: templates/README.md
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+
+  - role: main
+    name: next
+    version: 16.5.1
+    dir: out/next
+    registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/
+    token_env: NODE_AUTH_TOKEN
+    auth: basic
+    # The manifest is upstream's; the publish step adds the two optional dependencies
+    # and points publishConfig.registry at the mirror. The only file that differs from
+    # upstream's tarball is the loader (dist/build/swc/index.js and its ESM twin), and
+    # commands/fetch says exactly what changes in it.
+    manifest_shape: upstream
+    optional_dependencies:
+      - "@next/swc-linux-riscv64-gnu"
+      - "@next/swc-linux-riscv64-musl"
+
+physical:
+  registry: https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-group
+  auth: none
+  source: registry
+  # The runner is a glibc riscv64 machine; the musl package is checked for presence and
+  # architecture only, and the report says it was not executed.
+  variants: [glibc]

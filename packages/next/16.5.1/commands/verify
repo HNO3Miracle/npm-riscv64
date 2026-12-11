@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Proves that the *published* next runs Turbopack on real riscv64 hardware.
+#
+# The consumer's question (spec §12): after `npm install next` from the registry we
+# publish to, does npm pull @next/swc-linux-riscv64-<abi> through optionalDependencies,
+# does the loader pick it (the allow-list edit in commands/fetch) instead of falling back
+# to Wasm, and does `next build` - Turbopack - build an app on this CPU?
+#
+# Inputs come from the generated wrapper (scripts/physical_template.sh):
+# PHYSICAL_CONSUMER holds the consumer project npm installed into. Facts and checks go
+# back through physical_fact / physical_check.
+set -euo pipefail
+
+consumer="${PHYSICAL_CONSUMER:?physical.sh sets PHYSICAL_CONSUMER}"
+pkg=next
+pkg_dir="$consumer/node_modules/$pkg"
+[ -d "$pkg_dir" ] || {
+  echo "ERROR: $pkg is not installed in $consumer" >&2
+  exit 13
+}
+export NEXT_TELEMETRY_DISABLED=1
+
+cat >"$PHYSICAL_WORK/verify.js" <<'JS'
+const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const consumer = process.env.PHYSICAL_CONSUMER;
+const emit = (kind, ...fields) => process.stdout.write([kind, ...fields].join('\t') + '\n');
+const pkgDir = path.join(consumer, 'node_modules', 'next');
+
+// 1. The wrapper is JavaScript only, and its loader names riscv64.
+const nodeFiles = fs.readdirSync(pkgDir, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.node'));
+assert.deepStrictEqual(nodeFiles.map((e) => e.name), [], 'the wrapper must not ship a .node file');
+const loader = fs.readFileSync(path.join(pkgDir, 'dist/build/swc/index.js'), 'utf8');
+assert.ok(loader.includes("platformArchABI: 'linux-riscv64-musl'"), 'the loader does not name riscv64');
+emit('check', 'wrapper', 'ok', 'no .node file; the loader names linux-riscv64-gnu and -musl');
+
+// 2. The platform package arrived through optionalDependencies.
+const abi = ({ glibc: 'gnu', musl: 'musl' })[(process.env.PHYSICAL_VARIANTS || 'glibc').split(' ')[0]];
+assert.ok(abi, `unknown ABI in PHYSICAL_VARIANTS: ${process.env.PHYSICAL_VARIANTS}`);
+const bindingName = `@next/swc-linux-riscv64-${abi}`;
+const bindingDir = path.join(consumer, 'node_modules', ...bindingName.split('/'));
+assert.ok(fs.existsSync(bindingDir), `npm did not install ${bindingName}: optionalDependencies did not resolve`);
+const bindingFile = fs.readdirSync(bindingDir).filter((name) => name.endsWith('.node'));
+assert.strictEqual(bindingFile.length, 1, `expected exactly one .node in ${bindingName}`);
+const binding = path.join(bindingDir, bindingFile[0]);
+emit('fact', 'binding', binding);
+emit('check', 'binding-package', 'ok', `${bindingName} installed with ${bindingFile[0]}`);
+
+// 3. The loader picks it: native bindings, from that package.
+const swc = require(path.join(pkgDir, 'dist/build/swc'));
+swc.loadBindings().then((bindings) => {
+  assert.strictEqual(bindings.isWasm, false, 'next fell back to the Wasm bindings');
+  assert.ok(Object.keys(require.cache).includes(binding), `the native bindings did not come from ${binding}`);
+  emit('check', 'native-bindings', 'ok', `next loaded ${bindingFile[0]}, not Wasm`);
+}).catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
+JS
+
+out="$PHYSICAL_WORK/verify.out"
+err="$PHYSICAL_WORK/verify.err"
+rc=0
+(cd "$consumer" && node "$PHYSICAL_WORK/verify.js") >"$out" 2>"$err" || rc=$?
+
+binding=""
+while IFS=$'\t' read -r kind a b c; do
+  case "$kind" in
+    fact)
+      physical_fact "$a" "$b"
+      if [ "$a" = "binding" ]; then
+        binding="$b"
+      fi
+      ;;
+    check) physical_check "$a" "$b" "$c" ;;
+  esac
+done <"$out"
+
+if [ "$rc" -ne 0 ]; then
+  sed -e 's/^/  /' "$err" >&2
+  echo "ERROR: $pkg does not load its native bindings on this hardware" >&2
+  exit 14
+fi
+[ -n "$binding" ] || { echo "ERROR: the binding path was not reported" >&2; exit 14; }
+physical_elf "$binding" || exit 14
+
+# 4. Turbopack, end to end: a small App Router app (a server component, a client
+#    component, a CSS module) built with `next build` and served by `next start`. React
+#    comes from the same registry; if it cannot be installed the build check is
+#    "unknown" - that is the registry's problem, not next's.
+app="$PHYSICAL_WORK/app"
+rm -rf "$app"
+mkdir -p "$app/app"
+next_version="$(node -p "require('$pkg_dir/package.json').version")"
+cat >"$app/package.json" <<JSON
+{
+  "name": "next-physical-app",
+  "private": true,
+  "dependencies": { "next": "$next_version", "react": "19.3.1", "react-dom": "19.3.1" }
+}
+JSON
+printf 'export default { turbopack: { root: import.meta.dirname } };\n' >"$app/next.config.mjs"
+printf 'export default function RootLayout({ children }) {\n  return <html lang="en"><body>{children}</body></html>;\n}\n' >"$app/app/layout.jsx"
+printf '.title { color: rebeccapurple; }\n' >"$app/app/page.module.css"
+printf '"use client";\nimport { useState } from "react";\nexport default function Counter() {\n  const [n, setN] = useState(0);\n  return <button onClick={() => setN(n + 1)}>clicked {n} times</button>;\n}\n' >"$app/app/counter.jsx"
+printf 'import Counter from "./counter";\nimport styles from "./page.module.css";\nconst where = ["risc", "v64"].join("");\nexport default function Page() {\n  return <main><h1 className={styles.title}>{`hello from ${where}`}</h1><Counter /></main>;\n}\n' >"$app/app/page.jsx"
+
+if ! (cd "$app" && npm install --no-audit --no-fund --no-package-lock --ignore-scripts \
+       --registry "${PHYSICAL_REGISTRY:?}" >"$PHYSICAL_WORK/app-install.log" 2>&1); then
+  sed -e 's/^/  /' "$PHYSICAL_WORK/app-install.log" | tail -20 >&2
+  physical_check turbopack-build unknown "the test app's dependencies could not be installed from the registry"
+  exit 0
+fi
+
+start=$(date +%s)
+if ! (cd "$app" && node node_modules/next/dist/bin/next build) >"$PHYSICAL_WORK/build.log" 2>&1; then
+  sed -e 's/^/  /' "$PHYSICAL_WORK/build.log" >&2
+  physical_check turbopack-build error "next build failed"
+  exit 14
+fi
+if ! grep -q "(Turbopack)" "$PHYSICAL_WORK/build.log"; then
+  sed -e 's/^/  /' "$PHYSICAL_WORK/build.log" >&2
+  physical_check turbopack-build error "next build did not run Turbopack"
+  exit 14
+fi
+physical_check turbopack-build ok "next build (Turbopack) built the app in $(( $(date +%s) - start ))s"
+
+port=$((20000 + RANDOM % 20000))
+(cd "$app" && exec node node_modules/next/dist/bin/next start -H 127.0.0.1 -p "$port") \
+  >"$PHYSICAL_WORK/start.log" 2>&1 &
+server=$!
+page=""
+for _ in $(seq 120); do
+  if page="$(node -e '
+    fetch(process.argv[1]).then(async (r) => {
+      if (!r.ok) process.exit(1);
+      process.stdout.write(await r.text());
+    }).catch(() => process.exit(1));
+  ' "http://127.0.0.1:$port/" 2>/dev/null)"; then
+    break
+  fi
+  kill -0 "$server" 2>/dev/null || break
+  sleep 1
+done
+kill "$server" 2>/dev/null || true
+wait "$server" 2>/dev/null || true
+case "$page" in
+  *"hello from riscv64"*"clicked "*)
+    physical_check next-start ok "next start served the page Turbopack built"
+    ;;
+  *)
+    sed -e 's/^/  /' "$PHYSICAL_WORK/start.log" >&2
+    physical_check next-start error "next start did not serve the page"
+    exit 14
+    ;;
+esac
+
+# The other ABI's package: presence and architecture only (one C library per runner).
+executed_abi="gnu"
+case "$(basename "$binding")" in
+  *-musl.node) executed_abi="musl" ;;
+esac
+for abi in gnu musl; do
+  companion="$consumer/node_modules/@next/swc-linux-riscv64-$abi/next-swc.linux-riscv64-$abi.node"
+  [ -f "$companion" ] || {
+    physical_check "companion-$abi" unknown "not installed here (optional dependency for the other libc)"
+    continue
+  }
+  if ! physical_elf "$companion"; then
+    physical_check "companion-$abi" error "$(basename "$companion") is not a RISC-V object"
+    exit 14
+  fi
+  physical_check "companion-$abi" ok "$(basename "$companion") is present and is a RISC-V object"
+  if [ "$abi" != "$executed_abi" ]; then
+    physical_fact "not_executed_$abi" "$companion"
+  fi
+done

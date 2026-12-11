@@ -1,0 +1,29 @@
+{
+  "name": "{{name}}",
+  "version": "{{version}}",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vercel/next.js"
+  },
+  "os": [
+    "{{os}}"
+  ],
+  "cpu": [
+    "{{cpu}}"
+  ],
+  "libc": [
+    "{{libc}}"
+  ],
+  "main": "{{main}}",
+  "files": [
+    "{{main}}"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">= 10"
+  },
+  "publishConfig": {
+    "registry": "{{registry}}",
+    "access": "public"
+  }
+}

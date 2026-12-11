@@ -1,0 +1,211 @@
+#!/bin/bash
+# Runs on riscv64 (the test image), unlike the build, which runs on amd64: the point is
+# that the cross-built next-swc loads and runs Turbopack on the target CPU, installed the
+# way a consumer installs it.
+#
+# Upstream's own test suites need the whole monorepo (pnpm workspace, jest harness,
+# Playwright for most of them), so they are not run here. What runs instead is the
+# consumer's question, end to end, on a small App Router app (tests/app: a server
+# component, a client component, global CSS and a CSS module):
+#
+#   1. the artifact is a RISC-V object, linked against the C library of this job;
+#   2. the wrapper carries no .node file, and its loader names riscv64 (commands/fetch);
+#   3. the platform package packs exactly binary + license.md + README + manifest, the
+#      shape of upstream's platform tarballs;
+#   4. installed from the packed tarballs, next loads the native binding, not Wasm;
+#   5. `next build` - Turbopack, the 16.x default - builds the app, and `next start`
+#      serves the prerendered page;
+#   6. `next dev` - Turbopack again, compiling on request - serves it;
+#   7. `next build --webpack` builds it too: the webpack path uses the same binary for
+#      its SWC transforms and minifier.
+set -euo pipefail
+
+case "${RISCV_LIBC:-glibc}" in
+  glibc) ABI=gnu ;;
+  musl) ABI=musl ;;
+  *) echo "ERROR: RISCV_LIBC=${RISCV_LIBC} is not a known ABI" >&2; exit 1 ;;
+esac
+libc="${RISCV_LIBC:-glibc}"
+
+WRAPPER="out/next"
+BINDING_DIR="out/binding-$libc"
+BINDING_NAME="next-swc.linux-riscv64-$ABI.node"
+BINDING_PKG="@next/swc-linux-riscv64-$ABI"
+ARTIFACT="$BINDING_DIR/$BINDING_NAME"
+# Pinned so the app is the same app on every run; next 16.5.1 accepts react 19.
+REACT_VERSION="19.3.1"
+
+fail() { echo "ERROR: $*" >&2; exit 1; }
+
+recipe_dir="${RECIPE_DIR:-}"
+[ -n "$recipe_dir" ] || fail "RECIPE_DIR is not set; this step reads its config from the recipe"
+expected_version="$(basename "$recipe_dir")"
+publish_registry="${RUYI_NPM_PUBLISH:-}"
+[ -n "$publish_registry" ] || fail "RUYI_NPM_PUBLISH is not set; the packed manifest has to name the publish registry"
+
+export NEXT_TELEMETRY_DISABLED=1
+
+echo "== riscv64 binding"
+[ -f "$ARTIFACT" ] || fail "missing $ARTIFACT (the build step places it there)"
+file -b "$ARTIFACT" | grep -q "RISC-V" || { file "$ARTIFACT" >&2; fail "$ARTIFACT is not a RISC-V object"; }
+echo "[test] artifact: $(file -b "$ARTIFACT" | cut -d, -f1-3) ($(du -h "$ARTIFACT" | cut -f1))"
+
+echo "== the wrapper"
+if find "$WRAPPER" -name '*.node' -print -quit | grep -q .; then
+  fail "$WRAPPER carries a .node file; the binding ships as its own package"
+fi
+for f in dist/build/swc/index.js dist/esm/build/swc/index.js; do
+  grep -q "platformArchABI: 'linux-riscv64-musl'" "$WRAPPER/$f" \
+    || fail "$WRAPPER/$f does not name riscv64; the fetch step's edit is missing"
+done
+version="$(node -p 'require("./out/next/package.json").version')"
+[ "$version" = "$expected_version" ] || fail "the wrapper is $version, the recipe publishes $expected_version"
+echo "[test] next@$version: no .node file, the loader names linux-riscv64-gnu and -musl"
+
+echo "== the platform package, packed the way the publish step packs it"
+work="$PWD/.riscv64-tests"
+rm -rf "$work"
+mkdir -p "$work/binding" "$work/pkgs"
+cp "$ARTIFACT" "$BINDING_DIR/license.md" "$work/binding/"
+render() {
+  sed -e "s|{{name}}|$BINDING_PKG|" \
+      -e "s|{{version}}|$version|" \
+      -e "s|{{registry}}|$publish_registry|" \
+      -e "s|{{os}}|linux|" \
+      -e "s|{{cpu}}|riscv64|" \
+      -e "s|{{libc}}|$libc|" \
+      -e "s|{{main}}|$BINDING_NAME|" \
+      "$1"
+}
+render "$recipe_dir/templates/package.json" > "$work/binding/package.json"
+render "$recipe_dir/templates/README.md" > "$work/binding/README.md"
+(cd "$work/binding" && npm pack --dry-run --json --ignore-scripts > "$work/binding.json")
+node - "$work/binding.json" "$BINDING_NAME" <<'JS'
+const fs = require("node:fs");
+const [, , reportPath, binary] = process.argv;
+const report = [].concat(JSON.parse(fs.readFileSync(reportPath, "utf8")))[0];
+const files = (report.files || []).map((f) => f.path).sort();
+const expected = [binary, "README.md", "license.md", "package.json"].sort();
+if (JSON.stringify(files) !== JSON.stringify(expected)) {
+  console.error(`[test] the platform package would ship ${JSON.stringify(files)}, expected ${JSON.stringify(expected)}`);
+  process.exit(1);
+}
+console.log(`[test] the platform package ships ${files.join(", ")} (${report.unpackedSize} bytes unpacked)`);
+JS
+
+echo "== install what a consumer gets"
+(cd "$WRAPPER" && npm pack --ignore-scripts --pack-destination "$work/pkgs" >/dev/null)
+(cd "$work/binding" && npm pack --ignore-scripts --pack-destination "$work/pkgs" >/dev/null)
+app="$work/app"
+cp -r "$recipe_dir/tests/app" "$app"
+node - "$app/package.json" "$work/pkgs/next-$version.tgz" \
+  "$work/pkgs/next-swc-linux-riscv64-$ABI-$version.tgz" "$BINDING_PKG" "$REACT_VERSION" <<'JS'
+const fs = require("node:fs");
+const [, , file, nextTgz, bindingTgz, bindingPkg, react] = process.argv;
+fs.writeFileSync(file, JSON.stringify({
+  name: "next-riscv64-app",
+  private: true,
+  scripts: {},
+  dependencies: {
+    next: `file:${nextTgz}`,
+    [bindingPkg]: `file:${bindingTgz}`,
+    react,
+    "react-dom": react,
+  },
+}, null, 2) + "\n");
+JS
+(cd "$app" && npm install --no-audit --no-fund --no-package-lock --ignore-scripts >/dev/null)
+[ -f "$app/node_modules/$BINDING_PKG/$BINDING_NAME" ] || fail "npm did not install $BINDING_PKG"
+if find "$app/node_modules/next" -name '*.node' -print -quit | grep -q .; then
+  fail "the installed wrapper carries a .node file"
+fi
+echo "[test] installed next@$version with $BINDING_PKG and react@$REACT_VERSION"
+
+# The loader, asked directly: native, and from the platform package. A Wasm fallback
+# would still let some of the steps below limp along (webpack), so it fails here.
+(cd "$app" && node - "$BINDING_PKG" <<'JS'
+const [, , bindingPkg] = process.argv;
+const swc = require("next/dist/build/swc");
+swc.loadBindings().then((bindings) => {
+  if (bindings.isWasm) {
+    console.error("[test] next loaded the Wasm bindings, not the native ones");
+    process.exit(1);
+  }
+  const native = require.resolve(bindingPkg);
+  if (!Object.keys(require.cache).includes(native)) {
+    console.error(`[test] the native bindings did not come from ${native}`);
+    process.exit(1);
+  }
+  console.log(`[test] next loaded native bindings from ${bindingPkg}`);
+}).catch((e) => { console.error(e); process.exit(1); });
+JS
+)
+
+# Starts a next server, waits for "/" and checks the page; the server is stopped
+# whatever the outcome. Used for `next start` and `next dev`.
+serve_and_check() {
+  local label="$1"; shift
+  local port=$((20000 + RANDOM % 20000))
+  local log="$work/$label.log"
+  (cd "$app" && exec node node_modules/next/dist/bin/next "$@" -H 127.0.0.1 -p "$port") > "$log" 2>&1 &
+  local pid=$!
+  local page=""
+  # The first request to `next dev` compiles the route, which takes a while on this CPU.
+  for _ in $(seq 300); do
+    if page="$(node -e '
+      fetch(process.argv[1]).then(async (r) => {
+        if (!r.ok) process.exit(1);
+        process.stdout.write(await r.text());
+      }).catch(() => process.exit(1));
+    ' "http://127.0.0.1:$port/" 2>/dev/null)"; then
+      break
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1
+  done
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  case "$page" in
+    *"hello from riscv64"*"clicked "*) ;;
+    *)
+      sed -e 's/^/  /' "$log" >&2
+      fail "$label did not serve the page"
+      ;;
+  esac
+  if grep -q "WASM\|Wasm bindings" "$log"; then
+    sed -e 's/^/  /' "$log" >&2
+    fail "$label ran on the Wasm bindings"
+  fi
+  echo "[test] $label served the page ($(printf '%s' "$page" | wc -c) bytes)"
+}
+
+echo "== next build (Turbopack)"
+(cd "$app" && node node_modules/next/dist/bin/next build) > "$work/build-turbopack.log" 2>&1 || {
+  sed -e 's/^/  /' "$work/build-turbopack.log" >&2
+  fail "next build failed"
+}
+grep -q "(Turbopack)" "$work/build-turbopack.log" || {
+  sed -e 's/^/  /' "$work/build-turbopack.log" >&2
+  fail "next build did not run Turbopack"
+}
+grep -rqs "rebeccapurple\|#639" "$app/.next/static" || fail "the CSS module did not reach .next/static"
+echo "[test] next build: Turbopack built the app"
+serve_and_check "next-start" start
+
+echo "== next dev (Turbopack)"
+rm -rf "$app/.next"
+serve_and_check "next-dev" dev
+grep -q "(Turbopack)" "$work/next-dev.log" || fail "next dev did not run Turbopack"
+
+echo "== next build --webpack (SWC transforms and minifier from the same binary)"
+rm -rf "$app/.next"
+(cd "$app" && node node_modules/next/dist/bin/next build --webpack) > "$work/build-webpack.log" 2>&1 || {
+  sed -e 's/^/  /' "$work/build-webpack.log" >&2
+  fail "next build --webpack failed"
+}
+grep -q "(webpack)" "$work/build-webpack.log" || {
+  sed -e 's/^/  /' "$work/build-webpack.log" >&2
+  fail "next build --webpack did not run webpack"
+}
+echo "[test] next build --webpack: built the app"
+serve_and_check "next-start-webpack" start

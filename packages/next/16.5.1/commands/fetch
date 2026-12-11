@@ -1,0 +1,108 @@
+#!/bin/bash
+# Two sources, the same split as the rolldown and lightningcss recipes:
+#
+#   1. the Rust workspace at an immutable tag - crates/next-napi-bindings is what gets
+#      rebuilt (it is Turbopack plus Next's SWC transforms, one .node file);
+#   2. the published npm wrapper "next" - 200 MB of compiled JavaScript (dist/, with
+#      its vendored dist/compiled/) that upstream's release pipeline produces with
+#      taskr and ncc. It is architecture independent, and the tarball is the one copy
+#      of it that is exactly what upstream shipped.
+#
+# The wrapper tarball is pinned by digest and fetched from the baseline registry
+# (RUYI_NPM_BASELINE), never from the group: in the group this project's own
+# next@16.5.1 would answer, which is a different tarball.
+#
+# Unlike rolldown's, this wrapper does need a change, and it is made here so the build,
+# the test and the publish all see the same bytes. See the comment at the edit below.
+set -euo pipefail
+
+SRC_DIR="${SRC_DIR:-src}"
+TMP_DIR="${TMP_DIR:-.fetch-tmp}"
+UPSTREAM_REPO="https://github.com/vercel/next.js"
+UPSTREAM_REF="v16.5.1"
+BASELINE="${RUYI_NPM_BASELINE:?RUYI_NPM_BASELINE is not set; the wrapper is fetched from upstream}"
+GLUE_URL="${BASELINE%/}/next/-/next-16.5.1.tgz"
+GLUE_SHA512="c46c5f3f3f7e6040a9fc273d6b229a218bc027d42fb0721c237108d9d7df5f47f85d137a2494ce1aecacef3655bd03df6020b9b6eadac30f6a7e9523ae11821f"
+
+echo "[fetch] route upstream: $UPSTREAM_REPO@$UPSTREAM_REF"
+rm -rf "$SRC_DIR"
+# The repository is large (the full history is several GB); a shallow clone of the tag
+# is ~330 MB and is all the build needs.
+if ! git clone --quiet --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_REPO" "$SRC_DIR" 2>/dev/null; then
+  echo "  [fetch] shallow clone of '$UPSTREAM_REF' failed, retrying with a full clone" >&2
+  rm -rf "$SRC_DIR"
+  git clone --quiet "$UPSTREAM_REPO" "$SRC_DIR" || exit 1
+  git -C "$SRC_DIR" checkout --quiet "$UPSTREAM_REF" || exit 1
+fi
+
+echo "[fetch] route npm: $GLUE_URL"
+mkdir -p "$TMP_DIR"
+curl -sSfL -o "$TMP_DIR/next-16.5.1.tgz" "$GLUE_URL"
+echo "${GLUE_SHA512}  ${TMP_DIR}/next-16.5.1.tgz" | sha512sum -c - >/dev/null
+
+rm -rf "$SRC_DIR/out/next"
+mkdir -p "$SRC_DIR/out/next"
+tar xzf "$TMP_DIR/next-16.5.1.tgz" -C "$SRC_DIR/out/next" --strip-components=1
+for f in package.json dist/build/swc/index.js dist/esm/build/swc/index.js; do
+  test -f "$SRC_DIR/out/next/$f" || {
+    echo "ERROR: the npm tarball has no $f" >&2
+    exit 1
+  }
+done
+
+# The one source change. next's loader (dist/build/swc/index.js, and its ESM twin)
+# does not ask the triples table which platforms exist; it asks getSupportedArchTriples(),
+# an allow-list that names linux x64, arm64 and arm and nothing else. On riscv64 the
+# list is empty, so the loader never tries to require a platform package at all: it
+# warns "next-swc does not have native bindings support for target triple [object
+# Object]", downloads @next/swc-wasm-nodejs, and `next build` stops with "Turbopack is
+# not supported on this platform (linux/riscv64) because native bindings are not
+# available" (measured with 16.5.1 on the K3). Publishing @next/swc-linux-riscv64-* is therefore not enough
+# by itself - the allow-list has to name riscv64.
+#
+# The bundled triples table (dist/compiled/@napi-rs/triples) knows riscv64 only as
+# linux-riscv64-gnu, so the musl triple is added next to it, in the shape the table
+# uses for every other musl target; the loader tries the entries in order and keeps the
+# first one that loads, which on a musl host is the -musl package (a glibc .node fails
+# to load there for want of libc.so.6). `next info` reads the same function, so it
+# reports the riscv64 packages too.
+#
+# The edit is an exact string replacement that must match once per file; anything else
+# stops the fetch, because a loader that silently stays unpatched would publish a
+# wrapper that installs the binding and then never loads it.
+node - "$SRC_DIR/out/next" <<'JS'
+const fs = require("node:fs");
+const path = require("node:path");
+const root = process.argv[2];
+const anchor = "            arm64: linux.arm64,\n";
+const added =
+  anchor +
+  "            // riscv64 (RuyiRepo/npm-riscv64): @next/swc-linux-riscv64-gnu and -musl\n" +
+  "            riscv64: [\n" +
+  "                ...linux.riscv64 || [],\n" +
+  "                {\n" +
+  "                    platform: 'linux',\n" +
+  "                    arch: 'riscv64',\n" +
+  "                    abi: 'musl',\n" +
+  "                    platformArchABI: 'linux-riscv64-musl',\n" +
+  "                    raw: 'riscv64gc-unknown-linux-musl'\n" +
+  "                }\n" +
+  "            ],\n";
+for (const rel of ["dist/build/swc/index.js", "dist/esm/build/swc/index.js"]) {
+  const file = path.join(root, rel);
+  const text = fs.readFileSync(file, "utf8");
+  const hits = text.split(anchor).length - 1;
+  if (hits !== 1) {
+    console.error(`ERROR: ${rel} has the arm64 allow-list entry ${hits} times, expected once`);
+    process.exit(1);
+  }
+  if (text.includes("riscv64:")) {
+    console.error(`ERROR: ${rel} already names riscv64; this edit is for a wrapper that does not`);
+    process.exit(1);
+  }
+  fs.writeFileSync(file, text.replace(anchor, added));
+  console.log(`[fetch] ${rel}: riscv64 added to getSupportedArchTriples()`);
+}
+JS
+
+echo "[fetch] rust sources at $SRC_DIR ($(ls -A "$SRC_DIR" | wc -l) entries), js wrapper at $SRC_DIR/out/next"

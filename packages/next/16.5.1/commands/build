@@ -1,0 +1,94 @@
+#!/bin/bash
+# Builds next-swc (crates/next-napi-bindings: Turbopack, the Rust bundler, plus Next's
+# SWC transforms and minifier) for riscv64 and stages it as its own platform package.
+# Runs in the cross image: this is the largest workspace in this repository - well over
+# a thousand crates, thin LTO, one codegen unit per crate - and under qemu it would not
+# finish.
+#
+# The binding goes into out/binding-<libc>/, not into the wrapper: upstream ships the
+# binary as @next/swc-<platform>, and the loader finds it there by package name.
+set -euo pipefail
+
+libc="${RISCV_LIBC:-glibc}"
+case "$libc" in
+  glibc) abi="gnu" ;;
+  musl) abi="musl" ;;
+  *) echo "ERROR: RISCV_LIBC=$libc is not a known ABI" >&2; exit 1 ;;
+esac
+
+TARGET="${RISCV_TARGET:-riscv64gc-unknown-linux-$abi}"
+# napi.binaryName is "next-swc"; napi-rs appends the platform, and the loader requires
+# exactly that name (dist/build/swc/index.js: `next-swc.${platformArchABI}.node`).
+BINDING_NAME="next-swc.linux-riscv64-$abi.node"
+BINDING_DIR="out/binding-$libc"
+WRAPPER="out/next"
+
+test -f "$WRAPPER/dist/build/swc/index.js" || {
+  echo "ERROR: the wrapper is missing ($WRAPPER); the fetch step places it there" >&2
+  exit 1
+}
+
+# rust-toolchain.toml pins a nightly (Turbopack uses unstable features), and the cross
+# image's default toolchain is a stable one. Installing the pinned one up front with the
+# riscv64 target keeps rustup from installing it on first use without that target.
+# The file also lists rustfmt/clippy/rust-analyzer/miri; none is needed to build, and
+# RUSTUP_TOOLCHAIN makes rustup use the channel without reconciling that list.
+toolchain="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)"
+[ -n "$toolchain" ] || { echo "ERROR: no channel in rust-toolchain.toml" >&2; exit 1; }
+rustup toolchain install "$toolchain" --profile minimal --target "$TARGET" --no-self-update
+export RUSTUP_TOOLCHAIN="$toolchain"
+
+# Upstream's own build line (packages/next-swc/package.json, build-native-release):
+#   napi build --platform -p next-napi-bindings --release
+#              --features tracing/release_max_level_trace
+# napi build is a cargo wrapper that also renames the cdylib; cargo is called directly so
+# the JavaScript tooling of the monorepo (pnpm, @napi-rs/cli) is not needed, and the
+# rename is done below. The workspace's .cargo/config.toml supplies the target flags
+# (tokio_unstable, share-generics, -crt-static off for musl, lld for non-x86_64 gnu).
+echo "[build] cargo build --release -p next-napi-bindings --target $TARGET ($toolchain)"
+cargo build --release -p next-napi-bindings --target "$TARGET" \
+  --features tracing/release_max_level_trace
+
+mkdir -p "$BINDING_DIR"
+install -m 0644 "target/$TARGET/release/libnext_napi_bindings.so" "$BINDING_DIR/$BINDING_NAME"
+# Not stripped: upstream's platform binaries keep their symbol table too (the 16.5.1
+# linux-arm64-gnu one is "not stripped"), and Turbopack's panic backtraces use it.
+# Upstream's platform packages carry the repository's license.md next to the binary
+# (npm always packs a license file, whatever "files" says).
+install -m 0644 license.md "$BINDING_DIR/license.md"
+
+if ! file -b "$BINDING_DIR/$BINDING_NAME" | grep -q "RISC-V"; then
+  echo "ERROR: $BINDING_DIR/$BINDING_NAME is not a RISC-V object:" >&2
+  file "$BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+
+links="$(riscv64-linux-"$abi"-objdump -p "$BINDING_DIR/$BINDING_NAME" 2>/dev/null \
+  | sed -n 's/^ *NEEDED *//p' || true)"
+if [ -z "$links" ]; then
+  echo "ERROR: cannot read the dynamic section of $BINDING_DIR/$BINDING_NAME" >&2
+  exit 1
+fi
+printf '%s\n' "$links"
+# glibc's C library is "libc.so.6" and musl's is "libc.so"; a prefix match accepts both.
+if printf '%s\n' "$links" | grep -qx "libc.so.6"; then
+  actual="glibc"
+elif printf '%s\n' "$links" | grep -qx "libc.so"; then
+  actual="musl"
+else
+  echo "ERROR: $BINDING_NAME links against no C library we recognise ($abi expected)" >&2
+  exit 1
+fi
+if [ "$actual" != "$libc" ]; then
+  echo "ERROR: $BINDING_NAME is linked against $actual, but this job builds $libc" >&2
+  exit 1
+fi
+
+# The directory becomes a package: the binary and the license, nothing else.
+entries="$(cd "$BINDING_DIR" && ls -A | LC_ALL=C sort | tr '\n' ' ')"
+if [ "$entries" != "license.md $BINDING_NAME " ]; then
+  echo "ERROR: $BINDING_DIR holds: $entries- only $BINDING_NAME and license.md belong there" >&2
+  exit 1
+fi
+
+echo "[build] binding: $BINDING_DIR/$BINDING_NAME ($(du -h "$BINDING_DIR/$BINDING_NAME" | cut -f1))"
