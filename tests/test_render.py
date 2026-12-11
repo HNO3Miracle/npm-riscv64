@@ -684,7 +684,10 @@ class RecipeTests(unittest.TestCase):
         self.repo.add_recipe("@demo/pkg", "1.0.0", stat=stat)
         with self.assertRaises(render.RenderError) as ctx:
             self.render("@demo/pkg", "1.0.0")
-        self.assertIn("does not match the recipe version directory", str(ctx.exception))
+        self.assertIn("is neither the recipe version", str(ctx.exception))
+        # A suffixed version is legitimate for a platform payload, but only with its own
+        # dist-tag - the same throw also has to say so (CX4/CX10).
+        self.assertIn("must declare its own dist-tag", str(ctx.exception))
 
     def test_requires_version_drift_is_rejected(self):
         stat = textwrap.dedent(
@@ -985,6 +988,394 @@ class PublishSourceTests(unittest.TestCase):
         )
         spec = self._specs(script)[0]
         self.assertIn("@demo/binding-linux-riscv64-gnu", spec["readme_text"])
+
+
+class PublishDryRunTests(unittest.TestCase):
+    """The publish step, run by a pull request, must not reach the registry.
+
+    `overlay source missing: src/install.js` was found by the only run allowed to
+    publish - after the merge. The step now runs on every pull request with
+    PUBLISH_DRY_RUN=1: everything that can fail before the upload happens (the base
+    tarball and its integrity, the overlay sources, the manifest, the packed size) and
+    the upload does not. This test drives the rendered script itself, so the switch is
+    proven where it is used rather than by grepping for it.
+    """
+
+    # `pack --dry-run --json` in npm >= 11 answers one object keyed by package name, and
+    # that is the shape the helper reads; `view` is what the read-back assertion asks.
+    STUB_NPM = """#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  pack)
+    printf '%s' "${STUB_PACK_JSON:?}"
+    ;;
+  publish)
+    : > "${STUB_PUBLISH_MARKER:?}"
+    echo "+ published"
+    ;;
+  view)
+    printf '%s' "${STUB_VIEW_JSON:?}"
+    ;;
+  *) echo "stub npm: unexpected command $1" >&2; exit 1 ;;
+esac
+"""
+
+    def _workspace(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        recipe_dir = root / "packages/demo/1.0.0"
+        recipe_dir.mkdir(parents=True)
+        files = {"templates/package.json": json.dumps({
+            "name": "{{name}}", "version": "{{version}}", "main": "index.js",
+        })}
+        for relative, content in files.items():
+            path = recipe_dir / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        recipe = {
+            "upstream": {"repo": "https://github.com/example/demo", "ref": "v1.0.0"},
+            "artifacts": {"path": "*.node"},
+            "npm_publish": [{
+                "role": "main", "name": "demo", "version": "1.0.0", "dir": "out/demo",
+                "manifest_shape": "template",
+                "manifest_template": "templates/package.json",
+                "registry": "https://registry.example.net/repository/npm-local",
+                "token_env": "NODE_AUTH_TOKEN",
+            }],
+        }
+        target = rl.Target(pkg="demo", ver="1.0.0", path=recipe_dir)
+        script = render.generate_publish(recipe, target, "*.node", recipe_dir)
+        steps = root / "steps"
+        steps.mkdir()
+        (steps / "publish.sh").write_text(script, encoding="utf-8")
+        shutil.copy(REPO_ROOT / "scripts" / "publish_manifest.mjs", steps / "manifest.mjs")
+        # The package the build would have produced.
+        package = root / "src" / "out" / "demo"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": "demo", "version": "1.0.0", "main": "index.js"}) + "\n",
+            encoding="utf-8",
+        )
+        (package / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+        # A stub npm: `pack --dry-run` answers like npm's --json output, `publish`
+        # records that it was called.
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "npm"
+        stub.write_text(self.STUB_NPM, encoding="utf-8")
+        stub.chmod(0o755)
+        return root, bin_dir, recipe_dir
+
+    def _run(self, root, bin_dir, recipe_dir, extra_env=None):
+        env = {
+            "PATH": "%s:%s" % (bin_dir, os.environ.get("PATH", "")),
+            "HOME": str(root / "home"),
+            "SRC_DIR": "src",
+            "STUB_PACK_JSON": json.dumps({"demo": {
+                "name": "demo", "version": "1.0.0", "filename": "demo-1.0.0.tgz",
+                "integrity": "sha512-" + "A" * 64, "shasum": "a" * 40,
+                "size": 1234, "unpackedSize": 4096, "files": [{"path": "index.js"}],
+            }}),
+            "STUB_VIEW_JSON": json.dumps({
+                "name": "demo", "version": "1.0.0",
+                "dist": {"integrity": "sha512-" + "A" * 64,
+                         "tarball": "https://registry.example.net/demo-1.0.0.tgz"},
+            }),
+            "STUB_PUBLISH_MARKER": str(root / "publish-was-called"),
+            "RECIPE_ROOT": str(recipe_dir),
+        }
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["bash", "steps/publish.sh"], cwd=root, env=env,
+            capture_output=True, text=True,
+        )
+
+    def test_dry_run_assembles_the_package_and_upload_nothing(self):
+        root, bin_dir, recipe_dir = self._workspace()
+        result = self._run(root, bin_dir, recipe_dir, {"PUBLISH_DRY_RUN": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("dry run: demo@1.0.0 assembled", result.stdout)
+        self.assertIn("nothing uploaded", result.stdout)
+        self.assertFalse((root / "publish-was-called").exists(),
+                         "a dry run reached npm publish")
+        self.assertFalse((root / "publish-reports").exists(),
+                         "a dry run wrote a publish report; the report is about a registry")
+
+    def test_a_real_run_still_publishes(self):
+        # The same workspace without the switch: the stub npm sees `publish`, so the
+        # test above proves the switch and not a broken script.
+        root, bin_dir, recipe_dir = self._workspace()
+        result = self._run(root, bin_dir, recipe_dir)
+        self.assertIn("publish", result.stdout.lower())
+        self.assertTrue((root / "publish-was-called").exists(),
+                        "the switch leaked into the real path: %s" % result.stdout[-500:])
+
+
+class PublishDryRunVariantTests(unittest.TestCase):
+    """A build job holds only the ABI it built; the dry run has to know that.
+
+    rolldown publishes one binding package per ABI from a single publish step, while the
+    glibc job's tree has no `out/binding-musl` - so a dry run that called every absent
+    directory a failure made both variants red on a healthy build (the merged publish job
+    is the only place both halves exist). The skip is scoped to the other ABI's package:
+    the same absence for the ABI this job *did* build stays a failure, and a real publish
+    never skips anything.
+    """
+
+    STUB_NPM = PublishDryRunTests.STUB_NPM
+
+    def _workspace(self, variant: str):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        recipe_dir = root / "packages/demo/1.0.0"
+        recipe_dir.mkdir(parents=True)
+        template = recipe_dir / "templates" / "package.json"
+        template.parent.mkdir(parents=True)
+        template.write_text(
+            json.dumps({"name": "{{name}}", "version": "{{version}}", "main": "x.node"}),
+            encoding="utf-8",
+        )
+        entries = []
+        for libc, package in (("glibc", "gnu"), ("musl", "musl")):
+            entries.append({
+                "role": "binding", "name": "@demo/binding-%s" % package,
+                "version": "1.0.0", "dir": "out/binding-" + libc, "os": "linux",
+                "cpu": "riscv64", "libc": libc, "main": "x.node",
+                "manifest_shape": "template",
+                "manifest_template": "templates/package.json",
+                "registry": "https://registry.example.net/repository/npm-local",
+                "token_env": "NODE_AUTH_TOKEN",
+            })
+        recipe = {
+            "upstream": {"repo": "https://github.com/example/demo", "ref": "v1.0.0"},
+            "artifacts": {"path": "*.node"},
+            "npm_publish": entries,
+        }
+        target = rl.Target(pkg="demo", ver="1.0.0", path=recipe_dir)
+        script = render.generate_publish(
+            recipe, target, "*.node", recipe_dir, variant=variant
+        )
+        steps = root / "steps"
+        steps.mkdir()
+        (steps / "publish.sh").write_text(script, encoding="utf-8")
+        shutil.copy(REPO_ROOT / "scripts" / "publish_manifest.mjs", steps / "manifest.mjs")
+        # The glibc job's tree: its own ABI only.
+        package = root / "src" / "out" / "binding-glibc"
+        package.mkdir(parents=True)
+        (package / "package.json").write_text(
+            json.dumps({"name": "@demo/binding-gnu", "version": "1.0.0", "main": "x.node"}) + "\n",
+            encoding="utf-8",
+        )
+        (package / "x.node").write_text("elf\n", encoding="utf-8")
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        stub = bin_dir / "npm"
+        stub.write_text(self.STUB_NPM, encoding="utf-8")
+        stub.chmod(0o755)
+        return root, bin_dir
+
+    def _run(self, root, bin_dir, extra_env=None):
+        env = {
+            "PATH": "%s:%s" % (bin_dir, os.environ.get("PATH", "")),
+            "HOME": str(root / "home"),
+            "SRC_DIR": "src",
+            "STUB_PACK_JSON": json.dumps({"demo": {
+                "name": "demo", "version": "1.0.0", "filename": "demo-1.0.0.tgz",
+                "integrity": "sha512-" + "A" * 64, "shasum": "a" * 40,
+                "size": 1234, "unpackedSize": 4096, "files": [{"path": "x.node"}],
+            }}),
+            "STUB_VIEW_JSON": json.dumps({
+                "name": "demo", "version": "1.0.0",
+                "dist": {"integrity": "sha512-" + "A" * 64,
+                         "tarball": "https://registry.example.net/demo-1.0.0.tgz"},
+            }),
+            "STUB_PUBLISH_MARKER": str(root / "publish-was-called"),
+        }
+        env.update(extra_env or {})
+        return subprocess.run(
+            ["bash", "steps/publish.sh"], cwd=root, env=env,
+            capture_output=True, text=True,
+        )
+
+    def test_the_other_abis_package_is_only_skipped_in_a_dry_run(self):
+        root, bin_dir = self._workspace("glibc")
+        result = self._run(root, bin_dir, {"PUBLISH_DRY_RUN": "1"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skip: @demo/binding-musl@1.0.0 is the musl package, this job built glibc",
+                      result.stdout)
+        # The ABI this job built was still assembled, so the skip did not swallow the gate.
+        self.assertIn("dry run: @demo/binding-gnu@1.0.0 assembled", result.stdout)
+        self.assertFalse((root / "publish-was-called").exists())
+
+    def test_the_abi_this_job_built_still_fails_when_it_is_missing(self):
+        root, bin_dir = self._workspace("musl")
+        result = self._run(root, bin_dir, {"PUBLISH_DRY_RUN": "1"})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("missing package directory: src/out/binding-musl", result.stdout)
+
+    def test_a_real_publish_never_skips_a_missing_abi(self):
+        # On the merged tree every ABI is present; if one is not, the upload must stop
+        # rather than publish half a recipe.
+        root, bin_dir = self._workspace("musl")
+        result = self._run(root, bin_dir)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("missing package directory: src/out/binding-musl", result.stdout)
+
+
+class PublishDryRunWiringTests(unittest.TestCase):
+    """The rendered action has to carry the dry run, for every recipe.
+
+    The step is worth nothing if a template edit drops it, and nothing in the publish
+    tests above would notice: they drive the script, not the action around it.
+    """
+
+    def test_every_rendered_action_runs_the_publish_step_without_the_upload(self):
+        for pkg, ver in (("bufferutil", "4.2.0"), ("rolldown", "1.3.3")):
+            root = REPO_ROOT / "packages" / pkg / ver
+            target = rl.Target(pkg=pkg, ver=ver, path=root)
+            rendered, _ = render.render_target(
+                REPO_ROOT / "packages", pkg, ver,
+                REPO_ROOT / ".github" / "templates" / "action.template.yml", {},
+            )
+            with self.subTest(recipe="%s@%s" % (pkg, ver)):
+                self.assertIn("name: publish (dry run)", rendered)
+                # It must stand exactly where publishing is *not* allowed.
+                block = rendered[rendered.index("name: publish (dry run)"):]
+                block = block[: block.index("run: |")]
+                self.assertIn("inputs.publish != 'true'", block)
+                self.assertIn("PUBLISH_DRY_RUN=1", rendered)
+                # And the real publish must still be the only one that uploads.
+                publish = rendered[rendered.index("- name: publish\n"):]
+                publish = publish[: publish.index("name: publish (dry run)")]
+                self.assertIn("inputs.publish == 'true'", publish)
+                self.assertNotIn("PUBLISH_DRY_RUN", publish)
+
+
+class PlatformVersionTests(unittest.TestCase):
+    """Same name, suffixed versions, and npm: aliases (CX4/CX10).
+
+    Upstream ships its platform payloads as *versions* of the same package, so one recipe
+    directory publishes several versions of one name, each with its own dist-tag, and the
+    JS wrapper addresses them through npm: alias specs.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = TempRepo(Path(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def stat(self, *, version: str, tag: str | None, specs: list[dict] | None, dep: str) -> str:
+        lines = [
+            "upstream:",
+            "  repo: https://github.com/example/demo",
+            "  ref: v0.1.0",
+            "",
+            "toolchain: cross",
+            "variants: [musl]",
+            "",
+            "artifacts:",
+            "  path: out/platform/*",
+            "",
+            "npm_publish:",
+            "  - role: binding",
+            '    name: "@demo/cli"',
+            f"    version: {version}",
+        ]
+        if tag:
+            lines.append(f"    tag: {tag}")
+        lines += [
+            "    dir: out/platform",
+            "    os: linux",
+            "    cpu: riscv64",
+            "    libc: musl",
+            "    generate_manifest: true",
+            "",
+            "  - role: main",
+            '    name: "@demo/cli"',
+            "    version: 0.1.0",
+            "    dir: out/wrapper",
+            "    generate_manifest: true",
+            "    optional_dependencies:",
+            f'      - "{dep}"',
+        ]
+        if specs is not None:
+            lines.append("    optional_dependency_specs:")
+            for item in specs:
+                lines.append(f'      - name: "{item["name"]}"')
+                lines.append(f'        spec: "{item["spec"]}"')
+        return "\n".join(lines) + "\n"
+
+    def render(self, stat: str) -> str:
+        """Render and return the publish snippets, where the specs actually live."""
+        self.repo.add_recipe("@demo/cli", "0.1.0", stat=stat)
+        _, scripts = render.render_target(
+            self.repo.packages,
+            "@demo/cli",
+            "0.1.0",
+            Path(REAL_TEMPLATE),
+            {},
+        )
+        return scripts["publish"]
+
+    def test_a_suffixed_platform_version_carries_its_own_tag(self):
+        out = self.render(
+            self.stat(
+                version="0.1.0-linux-riscv64",
+                tag="linux-riscv64",
+                specs=[{"name": "@demo/cli-linux-riscv64", "spec": "npm:@demo/cli@0.1.0-linux-riscv64"}],
+                dep="@demo/cli-linux-riscv64",
+            )
+        )
+        self.assertIn('"version": "0.1.0-linux-riscv64"', out)
+        self.assertIn('"tag": "linux-riscv64"', out)
+        # The platform payload is a `binding` role: it is the package that carries the
+        # native files, published under its own suffixed version (CX10).
+        # The alias points at the published pair, not at a package npm could resolve.
+        self.assertIn('"@demo/cli-linux-riscv64": "npm:@demo/cli@0.1.0-linux-riscv64"', out)
+
+    def test_a_recipe_version_entry_publishes_as_latest(self):
+        # A recipe whose only publish target is the main package: no tag needed, and the
+        # default has to reach npm publish as --tag latest (CX4 keeps it explicit).
+        self.repo.add_recipe("@demo/cli", "0.1.0", stat=textwrap.dedent("""\
+            upstream:
+              repo: https://github.com/example/demo
+              ref: v0.1.0
+
+            artifacts:
+              path: build/Release/*.node
+
+            npm_publish:
+              - role: main
+                name: "@demo/cli"
+                version: 0.1.0
+                dir: .
+                generate_manifest: true
+            """))
+        _, scripts = render.render_target(
+            self.repo.packages, "@demo/cli", "0.1.0", Path(REAL_TEMPLATE), {}
+        )
+        self.assertIn('"tag": "latest"', scripts["publish"])
+
+    def test_a_suffixed_version_without_a_tag_is_refused(self):
+        with self.assertRaises(render.RenderError) as ctx:
+            self.render(
+                self.stat(version="0.1.0-linux-riscv64", tag=None, specs=None, dep="@demo/cli")
+            )
+        self.assertIn("must declare its own dist-tag", str(ctx.exception))
+
+    def test_an_alias_pointing_nowhere_is_refused(self):
+        with self.assertRaises(render.RenderError) as ctx:
+            self.render(
+                self.stat(
+                    version="0.1.0-linux-riscv64",
+                    tag="linux-riscv64",
+                    specs=[{"name": "@demo/cli-linux-riscv64", "spec": "npm:@demo/cli@0.1.0-mips"}],
+                    dep="@demo/cli-linux-riscv64",
+                )
+            )
+        self.assertIn("does not name a platform package this recipe publishes", str(ctx.exception))
 
 
 class ManifestGenerationTests(unittest.TestCase):

@@ -4,6 +4,12 @@ set -euo pipefail
 # riscv64 emulation, and it keeps token handling straightforward.
 REPO_ROOT="$(pwd)"
 SRC_DIR="${SRC_DIR:-src}"
+# The ABI this job built, baked in at render time. A recipe that builds two of them
+# publishes one package per ABI from this single step, but a build job holds only the
+# artifacts of its own ABI - the publish job merges every variant's tree afterwards
+# (D43/A1). Knowing which half it has is what lets a dry run below tell "the other ABI's
+# package" apart from "a package this build failed to produce".
+RUN_ABI="glibc"
 # The manifest helper travels next to this script, so no path comes from the workflow.
 STEPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export NPM_CONFIG_USERCONFIG="$REPO_ROOT/.npmrc.publish"
@@ -109,6 +115,14 @@ publish_pkg() {
     publish_dir="$work_dir/pkg"
   else
     publish_dir="$SRC_DIR/$P_DIR"
+    if [ ! -d "$publish_dir" ] && [ "${PUBLISH_DRY_RUN:-}" = "1" ] \
+      && [ -n "${P_LIBC:-}" ] && [ "${P_LIBC}" != "${RUN_ABI}" ]; then
+      # Not a failure in a dry run: this entry is the package of the *other* ABI, and
+      # the job that builds that ABI assembles - and checks - it there. The upload path
+      # never skips anything: it runs on the merged tree, where every ABI is present.
+      log "skip: $P_NAME@$P_VERSION is the $P_LIBC package, this job built $RUN_ABI"
+      return 0
+    fi
     [ -d "$publish_dir" ] || {
       log "missing package directory: $publish_dir"
       return 1
@@ -141,6 +155,18 @@ publish_pkg() {
   fetch_retries="$P_FETCH_RETRIES"
   log "upload $packed_bytes bytes, fetch timeout ${fetch_timeout}ms"
 
+  # Everything above is what can go wrong before the registry is involved: the base
+  # tarball and its integrity, the overlay sources, the manifest, the packed size. A
+  # dry run stops here - on purpose. A pull request runs this step, so a recipe whose
+  # publish step cannot assemble its own package fails in review instead of after the
+  # merge, where the only run allowed to publish finds it (a `overlay source missing`
+  # once cost exactly that). Nothing is uploaded and no report is written: the report
+  # states what the registry serves, and a dry run has not asked it anything.
+  if [ "${PUBLISH_DRY_RUN:-}" = "1" ]; then
+    log "dry run: $P_NAME@$P_VERSION assembled ($packed_bytes bytes), nothing uploaded"
+    return 0
+  fi
+
   # Publish, then read the registry answer instead of trusting a lookup: a registry
   # that proxies or groups another one also serves upstream versions of the same
   # name, so "npm view <name>@<version>" would call our own package published and
@@ -160,11 +186,13 @@ publish_pkg() {
   set +e
   if [ -n "$fetch_retries" ]; then
     npm publish "$abs_dir" --registry "$P_REGISTRY" --access public --force \
+      --tag "$P_TAG" \
       --ignore-scripts --no-audit --no-fund --loglevel http \
       --fetch-timeout "$fetch_timeout" --fetch-retries "$fetch_retries" 2>&1 |
       tee "$out_file"
   else
     npm publish "$abs_dir" --registry "$P_REGISTRY" --access public --force \
+      --tag "$P_TAG" \
       --ignore-scripts --no-audit --no-fund --loglevel http \
       --fetch-timeout "$fetch_timeout" 2>&1 |
       tee "$out_file"
@@ -323,6 +351,7 @@ publish_pkg <<'PUBLISH_SPEC'
   "os": "linux",
   "readme_text": "# `@rolldown/binding-linux-riscv64-gnu`\n\nThis is the **riscv64gc-unknown-linux-gnu** binary for `@rolldown/binding`\n",
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "1.3.3"
 }
 PUBLISH_SPEC
@@ -385,6 +414,7 @@ publish_pkg <<'PUBLISH_SPEC'
   "os": "linux",
   "readme_text": "# `@rolldown/binding-linux-riscv64-musl`\n\nThis is the **riscv64gc-unknown-linux-gnu** binary for `@rolldown/binding`\n",
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "1.3.3"
 }
 PUBLISH_SPEC
@@ -400,6 +430,7 @@ publish_pkg <<'PUBLISH_SPEC'
     "@rolldown/binding-linux-riscv64-musl": "1.3.3"
   },
   "registry": "https://forgestash.artifact.yuantu.ac.cn/repository/npm-riscv-local/",
+  "tag": "latest",
   "version": "1.3.3"
 }
 PUBLISH_SPEC

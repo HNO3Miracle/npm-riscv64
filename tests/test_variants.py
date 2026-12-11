@@ -242,6 +242,74 @@ physical:
         self.assertTrue(any("must be a subset" in p for p in messages), messages)
 
 
+class CoversModelTests(unittest.TestCase):
+    """``covers`` widens the platform labels without widening what we build (CX9)."""
+
+    def test_an_absent_field_covers_exactly_the_variants(self):
+        self.assertEqual(rl.covers_of({} ), ["glibc"])
+        self.assertEqual(rl.covers_of({"variants": ["musl"]}), ["musl"])
+
+    def test_the_field_widens_beyond_the_built_variants(self):
+        stat = {"variants": ["musl"], "covers": ["glibc", "musl"]}
+        self.assertEqual(rl.covers_of(stat), ["glibc", "musl"])
+
+    def test_order_is_the_fixed_abi_order_not_the_declared_one(self):
+        stat = {"variants": ["musl"], "covers": ["musl", "glibc"]}
+        self.assertEqual(rl.covers_of(stat), ["glibc", "musl"])
+
+    def test_the_variants_are_always_covered_even_if_the_field_omits_one(self):
+        # The model stays usable; validate_covers is what rejects the declaration.
+        stat = {"variants": ["glibc", "musl"], "covers": ["glibc"]}
+        self.assertEqual(rl.covers_of(stat), ["glibc", "musl"])
+
+
+class CoversValidationTests(unittest.TestCase):
+    def test_a_single_musl_build_covering_both_libcs_is_valid(self):
+        stat = stat_of(
+            artifacts="  musl: out/vendor/riscv64gc-unknown-linux-musl/**",
+            extra="variants: [musl]\ncovers: [glibc, musl]\ntoolchain: cross\n",
+        )
+        self.assertEqual(problems(stat), [])
+
+    def test_a_string_is_rejected(self):
+        messages = problems(stat_of(extra="covers: musl\n"))
+        self.assertTrue(any("must be a list" in m for m in messages), messages)
+
+    def test_an_unknown_abi_is_rejected(self):
+        messages = problems(stat_of(extra="covers: [uclibc]\n"))
+        self.assertTrue(any("not supported" in m for m in messages), messages)
+
+    def test_dropping_a_built_variant_is_rejected(self):
+        stat = stat_of(
+            artifacts="  glibc: prebuilds/linux-riscv64/*.glibc.node\n  musl: prebuilds/linux-riscv64/*.musl.node",
+            extra="variants: [glibc, musl]\ncovers: [glibc]\n",
+        )
+        messages = problems(stat)
+        self.assertTrue(any("drops ['musl']" in m for m in messages), messages)
+
+    def test_a_reversed_order_is_rejected(self):
+        messages = problems(stat_of(extra="covers: [musl, glibc]\n"))
+        self.assertTrue(any("fixed order" in m for m in messages), messages)
+
+    def test_hardware_may_verify_one_of_the_covered_abis(self):
+        stat = stat_of(
+            artifacts="  musl: out/vendor/riscv64gc-unknown-linux-musl/**",
+            extra=(
+                "variants: [musl]\ncovers: [glibc, musl]\ntoolchain: cross\n"
+                "physical:\n  registry: https://example.com/npm\n  variants: [glibc]\n"
+            ),
+        )
+        self.assertEqual(problems(stat), [])
+
+    def test_hardware_may_not_verify_an_abi_nothing_covers(self):
+        # glibc-only recipe claiming to verify musl hardware: nothing builds or covers it.
+        stat = stat_of(
+            extra="physical:\n  registry: https://example.com/npm\n  variants: [musl]\n"
+        )
+        messages = problems(stat)
+        self.assertTrue(any("cannot verify an ABI this recipe does not build" in m for m in messages), messages)
+
+
 class ArtifactNameTests(unittest.TestCase):
     def test_the_name_says_which_abi_it_holds(self):
         target = rl.Target(pkg="demo", ver="1.0.0", path=Path("."), variant="musl")
@@ -321,9 +389,19 @@ class ExpansionTests(unittest.TestCase):
             declared.setdefault(f"{target.pkg}@{target.ver}", set()).add(target.variant)
         self.assertTrue(all(variants for variants in declared.values()), declared)
         # Every recipe must at least keep the ABI it was built for before variants
-        # existed - losing glibc would silently unpublish working support.
+        # existed - losing glibc would silently unpublish working support. A recipe may
+        # stop *building* glibc only if it covers it with a single static build (CX9),
+        # which is a different way of keeping the support rather than dropping it.
+        covered: dict[str, set[str]] = {}
+        for target in targets:
+            covered.setdefault(f"{target.pkg}@{target.ver}", set()).update(
+                rl.covers_of(rl.load_stat(target))
+            )
         for ident, variants in declared.items():
-            self.assertIn("glibc", variants, f"{ident} no longer builds for glibc")
+            self.assertTrue(
+                "glibc" in variants or "glibc" in covered.get(ident, set()),
+                f"{ident} neither builds nor covers glibc",
+            )
 
 
 if __name__ == "__main__":

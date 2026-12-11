@@ -37,6 +37,13 @@ ARG MUSL_CROSS_SHA256=db0bc413bd4a93f2012cc74b9ba0c4af29d8bc18b88e9c61998738ccb9
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# lld is here for one specific failure: the GNU linker that ships with the musl cross
+# toolchain (binutils 2.37) cannot link a very large Rust binary - 3048 objects make it
+# fail with "bfd_new_link_order failed", measured while building codex. The musl linker
+# env var below stays musl-gcc so an existing recipe's link line does not change; a
+# recipe that needs lld passes -fuse-ld=lld from its own build snippet, which is why the
+# binary only has to exist in the image.
+#
 # build-essential is the *host* compiler: proc-macro crates and build scripts are
 # compiled for the build machine, and cargo needs a native linker for them. cmake
 # is needed by crates that build C sources through it - mimalloc (rolldown's
@@ -52,6 +59,7 @@ RUN apt-get update \
         g++-riscv64-linux-gnu \
         gcc-riscv64-linux-gnu \
         jq \
+        lld \
         nodejs \
         npm \
         pkg-config \
@@ -133,6 +141,16 @@ RUN set -eux; \
         exit 1; \
       fi; \
       rm -f /tmp/probe /tmp/probe.c; \
+      # -fuse-ld=lld needs a linker *named* ld.lld where collect2 looks for it, and \
+      # collect2 looks inside the toolchain's own prefix, not at $PATH: with apt lld \
+      # installed and /usr/bin/ld.lld in PATH, musl-gcc still fails with \
+      # "collect2: fatal error: cannot find 'ld'". These two names are what make it work. \
+      for d in /opt/riscv64-linux-musl-cross/bin /opt/riscv64-linux-musl-cross/riscv64-linux-musl/bin; do \
+        ln -sf /usr/bin/ld.lld "$d/ld.lld"; \
+        ln -sf /usr/bin/ld.lld "$d/riscv64-linux-musl-ld.lld"; \
+      done; \
+      /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc --version >/dev/null \
+        && echo "musl cross toolchain: lld reachable as ld.lld"; \
     else \
       echo "musl cross toolchain not requested (MUSL_CROSS=$MUSL_CROSS)"; \
     fi

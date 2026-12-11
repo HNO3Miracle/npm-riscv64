@@ -76,6 +76,19 @@ toolchain: native        # native | cross
 # one published package that carries both files.
 variants: [glibc]        # glibc | musl
 
+# Which riscv64 userspaces the built artifact runs on (CX9). Omitted = the same as
+# `variants`, which is what every native extension wants: a .node is linked against
+# one libc and only that libc can load it. It exists for payloads that are not linked
+# against a libc at all - a statically linked musl binary runs on a glibc userspace
+# too, so one build legitimately carries both platform labels, and the homepage's
+# `arch` list reports what a consumer can install rather than what we happen to build.
+# `covers` must include every declared variant, and anything beyond it has to be
+# proven: scripts/assert_coverage.py refuses a dynamically linked artifact, and the
+# test step runs the snippet once per covered ABI.
+#   variants: [musl]
+#   covers: [glibc, musl]
+covers: [glibc]
+
 # The built artifact(s), relative to the source root. Two shapes:
 #   path: <glob>            - one ABI (the old form, still valid)
 #   glibc: / musl: <glob>   - one glob per declared variant
@@ -124,8 +137,12 @@ npm_publish:
     manifest_shape: upstream
     manifest_template: templates/package.json
     readme: templates/README.md
-    optional_dependencies:      # main only: platform packages it references
+    optional_dependencies:      # main only: platform packages it references by name
       - "@scope/binding-linux-riscv64-gnu"
+    #   ... and, when the published name is not what npm should resolve, by spec:
+    optional_dependency_specs:  # main only: aliases ("npm:<name>@<version>")
+      - name: "@scope/binding-linux-riscv64-gnu"
+        spec: "npm:<published name>@<that version>"
     # platform fields, written for generated/template shapes and for role=binding
     os: linux
     cpu: riscv64
@@ -182,7 +199,10 @@ Validation (the renderer refuses to build otherwise):
 | `npm_publish[].libc` is one ABI and must be declared in `variants` | a platform package is one ABI; two ABIs are two packages |
 | `overlay` paths must not carry an ABI tag | overlays are directories, and node-gyp-build tells ABIs apart by file name inside one directory |
 | `optional_dependencies` must name a platform package this recipe publishes | a wrapper pointing at a package that does not exist looks broken to a consumer |
-| `physical.variants` must be a subset of `variants` | a hardware run cannot verify an ABI the recipe does not build |
+| `optional_dependency_specs` must be `npm:<name>@<version>` naming a platform entry this recipe publishes | an alias is resolved by the spec, not by the key: a spec pointing anywhere else installs a foreign or nonexistent package, and npm reports success |
+| `covers` must be a non-empty list of `glibc`/`musl`, in fixed order, containing every declared variant | it is what the homepage reports a consumer can install, so dropping a built ABI understates the package while inventing one overstates it |
+| `covers` beyond `variants` must be backed by a static artifact (`assert_coverage.py`) | a dynamically linked binary would need a loader a covered host does not have - the claim would fail exactly where it was advertised |
+| `physical.variants` must be a subset of `covers` | a hardware run verifies an ABI the artifact can run on, which covers names; a covered-but-emulated ABI is reported as unverified rather than as a pass |
 | `physical.registry` is required and must be an http(s) URL | a hardware run installs from a registry a consumer can read, which need not be the one the recipe publishes to |
 | `physical.auth` must be `none`, `token` or `basic`, and `token`/`basic` need `physical.token_env` | the credential is read from an environment variable, never written into a recipe |
 | `physical.source` must be `registry` or `tarball` | two ways to get the bytes, nothing else |
@@ -212,6 +232,22 @@ Seven fixed names: `fetch`, `patch`, `build`, `test`, `publish`, `install`, `ver
   environment - both are set for every container run. It must **not** derive the libc
   from a path: node-gyp-build and napi-rs disagree about where that spelling lives,
   and a guess that is wrong is silent (§2 `artifacts`, D43/V9).
+* The test snippet runs once per covered ABI (§2 `covers`). The run that happens in a
+  userspace other than the one it builds for has `RISCV_TEST_LIBC` set to that ABI
+  (`glibc` or `musl`), so the snippet can say which claim it is proving; `RISCV_VARIANT`
+  still answers "what was built". Both runs run the *same* snippet, so a coverage check
+  is a real check rather than a second smoke test.
+* The coverage run happens in a different *image* as well, because it has to be a
+  different userspace: the generated step derives it from the runtime image the job was
+  handed (`RISCV_TEST_IMAGE`, same repository, one tag over - `:riscv64` for a glibc
+  claim, `:musl` for a musl one), and refuses to run at all when the image it got is not
+  the userspace under claim. `RISCV_TEST_IMAGE_COVERED` overrides the derivation, and a
+  pinned image digest is taken as given rather than retagged.
+* `scripts/assert_coverage.py` is the gate behind that claim, and it inspects the trees
+  the recipe declares. It judges **ELF files only**: a published payload legitimately
+  carries metadata next to its binaries (`codex-package.json`), and data files say
+  nothing about a loader. An artifact set with no ELF file at all cannot support the
+  claim and fails.
 
 ## 4. Merging `common` and `patches`
 
@@ -282,9 +318,40 @@ recipes gets exactly what npmjs.org would have served.
   republished without rebuilding the other platforms: the recipe never had them in
   the first place, and a source tree cannot reproduce them.
 
+An `overlay` entry names the path **inside** the published package, and the build has
+to leave the file at that path in the build tree (§3). When the two differ - the
+artifact is staged under `out/` because that is where this recipe keeps its output,
+while the package needs it at its root - the entry is `staged-path:published-path`:
+
+```yaml
+overlay:
+  - out/bun/install.js:install.js    # the build staged it; upstream's tarball wants it
+                                     # at install.js, next to upstream's own one
+```
+
 Downloading the base inside the publish step, rather than in `fetch`, is deliberate:
 the publish side never influences the build key (§9), so a recipe can switch its
 publish shape - or fix its integrity hash - without invalidating every cached build.
+
+### 6.5 The dry run: a pull request assembles, only a merge uploads
+
+The publish step has two halves - assembling the package (base tarball and its
+integrity, overlay sources, manifest, packed size) and handing it to a registry. The
+first half is what a recipe can get wrong, and it used to be exercised only by the one
+run that is allowed to publish: after the merge. Every other run now runs the step with
+`PUBLISH_DRY_RUN=1` (§8, the action's `publish (dry run)` step), which stops after the
+assembly and logs `dry run: <name>@<version> assembled (N bytes), nothing uploaded`. A
+missing overlay source, a stale `base.integrity` or a manifest the recipe cannot shape
+therefore fails in review. Nothing is uploaded and no publish report is written - the
+report states what a registry serves, and a dry run has asked none anything.
+
+A recipe that builds two ABIs publishes one package per ABI from that one step, while a
+build job holds only the artifacts of the ABI it built (the merged tree exists only in
+the publish job, §7). The rendered step therefore records which ABI it is running for,
+and a dry run skips the package that belongs to the *other* ABI, saying so
+(`skip: … is the musl package, this job built glibc`). Every ABI's package is still
+assembled - and checked - by the job that built it, and a real publish never skips:
+there the tree holds both halves, and a missing directory is a failure.
 
 ### 6.2 The manifest (`manifest_shape`)
 
@@ -836,6 +903,15 @@ is where the environment work happens:
   `[SKIP]` for the rest instead of failing them. `--physical-registry <url>` rewrites
   `physical.registry`, so a fork verifies against its own group repository without
   editing a recipe.
+* A recipe that declares `physical:` and has no `commands/verify` is a **failure**, not
+  a skip, and it fails in the pull request: the recipe promised a hardware check, so
+  quietly dropping it would deliver a package nobody verified. `physical.template.yml`
+  cannot be rendered for such a recipe by construction, which is why the check does not
+  wait for the publish job to say so.
+* The publish job renders the hardware action only when the recipe claims it -
+  `scripts/physical_claim.py` answers once, with three exit codes: `0` claim the
+  template can honour (render), `1` no `physical:` section (render nothing, schedule
+  nothing), `2` a claim with a hole in it (fail).
 
 ### 12.2 The install step
 

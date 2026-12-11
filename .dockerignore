@@ -1,0 +1,18 @@
+# Neither Dockerfile copies anything from the build context: they install a toolchain
+# with RUN instructions only. The context therefore has no content worth sending, and
+# sending it is expensive here - `.dsh/tmp` keeps the multi-gigabyte working caches this
+# repository uses for rehearsals (upstream checkouts, cargo registries, tarballs), so a
+# careless `docker build .` from the repository root spends minutes tarring 77 GB before
+# the first instruction runs.
+#
+# Keep this list to paths that are never build inputs. A Dockerfile that needs a file
+# must add it here first, otherwise the build fails loudly (which is the intended order).
+.dsh/
+.git/
+.github/
+packages/
+tests/
+docs/
+preview/
+shots/
+node_modules/

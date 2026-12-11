@@ -50,8 +50,10 @@ npm_publish:
       kind: upstream-tarball
       url: https://registry.npmjs.org/bun/-/bun-1.4.5.tgz
       integrity: sha512-SWOAncfhwiqIyaZ3uyuUD/6o8aWbG8QtU6SChlz4u6U/C89gTZafLDCmbUvyNjx+ccxLLHV+lSsWqE1OBN8bBw==
+    # `src:dst` - the file the build staged lives under out/ (the wrapper tree), while
+    # the published package needs it at its root, where upstream's install.js is.
     overlay:
-      - install.js
+      - out/bun/install.js:install.js
     allow_overwrite: true
     manifest_shape: template
     manifest_template: templates/package.json

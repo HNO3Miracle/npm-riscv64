@@ -94,7 +94,16 @@ jobs:
     runs-on: ${{ vars.RISCV_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
-      max-parallel: 3
+      # Every job here is a container compiling Rust, and the hosted runner has one pool
+      # of 16 GB for all of them at once. Measured on this repository's heaviest recipe
+      # (codex, ~1000 crates): one build of it peaks at 18.3 GB with four rustc jobs, and
+      # a single rustc in that build was 6.8 GB - so the recipe asks the machine how much
+      # it has and starts no more jobs than fit, while this cap decides how many builds
+      # share the pool. Two is what fits next to a light recipe; three is what the first
+      # run tried, and it was killed mid-build. The value is about memory, not time:
+      # raise it on a runner with more RAM, and set RISCV_MAX_PARALLEL=1 to make the
+      # matrix strictly serial when even two do not fit.
+      max-parallel: ${{ fromJSON(vars.RISCV_MAX_PARALLEL || '2') }}
       matrix:
         target: ${{ fromJSON(needs.detect.outputs.targets) }}
     steps:
@@ -184,17 +193,61 @@ jobs:
       # GITHUB_TOKEN of a fork cannot read a package that was pushed from a laptop
       # into the owner's namespace - that combination turns a public image into
       # "403 Forbidden".
-      - name: Log in to the container registry (only with a token)
+      - name: Log in to the container registry
         if: startsWith(vars.RISCV_IMAGE || 'ghcr.io/', 'ghcr.io/')
         env:
           GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [ -z "${GHCR_TOKEN:-}" ]; then
-            echo "no GHCR_TOKEN secret set: pulling anonymously (public images work)"
+          # Two credentials can work, and they reach different packages:
+          #   GHCR_TOKEN  - a PAT with read:packages. Reads any namespace, including the
+          #                 owner's, so it is what a fork needs.
+          #   GITHUB_TOKEN - the workflow token. Reaches a package when the package
+          #                 inherits this repository's permissions (link the package to
+          #                 the repository, then select the inheritance in package
+          #                 settings). Nothing to configure, and nothing to rotate.
+          token="${GHCR_TOKEN:-}"
+          source="GHCR_TOKEN"
+          if [ -z "$token" ]; then
+            token="${GITHUB_TOKEN:-}"
+            source="GITHUB_TOKEN"
+          fi
+          if [ -z "$token" ]; then
+            # Say what this actually means, because the failure it leads to is a plain
+            # "unauthorized" on the pull and looks like a wrong tag: neither credential
+            # exists, so the pull is anonymous, and anonymous only works for public
+            # packages.
+            echo "no registry credential available: pulling anonymously"
+            echo "  this works only when the toolchain packages are public; if they are"
+            echo "  private, link the package to this repository and select the inherited"
+            echo "  permissions, or add a token with read:packages as the GHCR_TOKEN secret"
+            echo "  (a fork's GITHUB_TOKEN cannot read packages in the owner's namespace)"
+            # A pull request from a fork runs the *fork's* workflow file with the base
+            # repository's read-only token and with no secrets at all - GitHub refuses to
+            # hand secrets to fork workflows, because a fork could print them. So no
+            # secret can be configured that makes this run pull a private image, and the
+            # diagnosis has to be stated instead of searched for.
+            if [ "${{ github.event_name }}" = "pull_request" ] && \
+               [ "${{ github.event.pull_request.head.repo.fork }}" = "true" ]; then
+              echo "  NOTE: this is a pull request from a fork. Secrets are never passed"
+              echo "  to fork workflows, so GHCR_TOKEN cannot work here however it is set:"
+              echo "  make the toolchain packages public, or have the contributor run CI in"
+              echo "  their own fork with their own credential."
+            fi
             exit 0
           fi
-          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          # GHCR authorizes the credential, not the name - the username is not checked
+          # against the token's owner, so the actor is fine here.
+          if echo "$token" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin; then
+            echo "logged in to ghcr.io with $source"
+            exit 0
+          fi
+          # A failed login must not leave a credential behind: docker never falls back to
+          # anonymous once one exists for a registry, so a stale token would turn even a
+          # public image into "unauthorized". Drop it and continue.
+          docker logout ghcr.io >/dev/null 2>&1 || true
+          echo "::warning::docker login to ghcr.io failed ($source is not valid or lacks read:packages); continuing anonymously"
 
       - name: Pull toolchain images
         run: |
@@ -361,7 +414,14 @@ jobs:
   publish:
     name: publish (${{ matrix.publish.slug }})
     needs: [detect, build]
-    if: needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
+    # always() is deliberate: with GitHub's implicit success() guard, one failing build
+    # leg skipped this job entirely, so a recipe that broke - codex, when its build was
+    # killed for memory - also stopped every *other* recipe from being delivered. Each
+    # leg here works from its own recipe's tree, which a failed build does not upload (the
+    # pack step is unconditional but runs after the build step, so a failed leg has no
+    # tree), so a broken recipe still fails loudly at "no build tree was uploaded" while
+    # the healthy ones publish. detect is still required: its outputs say what to publish.
+    if: always() && needs.detect.outputs.publish == 'true' && vars.SKIP_PUBLISH != 'true'
     runs-on: ${{ vars.RISCV_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -447,6 +507,21 @@ jobs:
           PHYSICAL_REGISTRY: ${{ vars.PHYSICAL_REGISTRY }}
         run: |
           set -euo pipefail
+          # Not every recipe is verified on silicon, so not every recipe has this action
+          # to render. The claim is one script's answer rather than a guess here, and a
+          # recipe that *claims* hardware verification without the snippet to run it fails
+          # loudly: this render runs after the merge, which is exactly the wrong moment to
+          # learn that a recipe promised a check it cannot deliver.
+          rc=0
+          python3 scripts/physical_claim.py --pkg "${{ matrix.publish.pkg }}" \
+            --ver "${{ matrix.publish.ver }}" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "no hardware action: this recipe does not claim hardware verification"
+               exit 0 ;;
+            *) echo "ERROR: this recipe claims hardware verification but cannot deliver it"
+               exit 1 ;;
+          esac
           args=(
             --pkg "${{ matrix.publish.pkg }}"
             --ver "${{ matrix.publish.ver }}"

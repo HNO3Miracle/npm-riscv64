@@ -288,6 +288,80 @@ class PhysicalTemplateTests(unittest.TestCase):
             render.render_target(self.tmp / "packages", "demo", "1.0.0", PHYSICAL_TEMPLATE, {})
         self.assertIn("physical", str(caught.exception))
 
+    def test_check_all_fails_a_recipe_that_promises_a_hardware_check_it_cannot_run(self):
+        # The publish job renders this action after the merge, so a recipe whose
+        # physical: section has no verify snippet has to fail earlier than that. Skipping
+        # it silently was worse: the package ships without the verification it advertised.
+        (self.tmp / "packages" / "demo" / "1.0.0" / "commands" / "verify").unlink()
+        out = subprocess.run(
+            [sys.executable, "scripts/render.py", "--check-all", "--root", str(self.tmp / "packages")],
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertNotEqual(out.returncode, 0, out.stdout)
+        self.assertIn("physical", out.stdout)
+        self.assertIn("verify", out.stdout)
+
+    def test_check_all_skips_a_recipe_without_a_physical_section(self):
+        stat = STAT_WITH_PHYSICAL.replace(
+            "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n", ""
+        ).format(name="@demo/demo", ver="1.0.0")
+        stage_recipe(self.tmp, stat=stat, verify=None, pkg="plain")
+        out = subprocess.run(
+            [sys.executable, "scripts/render.py", "--check-all", "--root", str(self.tmp / "packages")],
+            cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.assertIn("[SKIP] plain@1.0.0", out.stdout)
+
+    def test_the_claim_script_answers_the_three_cases(self):
+        # 0 renders, 1 skips, 2 is a broken promise - the publish job branches on exactly
+        # these, so the numbers are part of the contract.
+        good = subprocess.run(
+            [sys.executable, "scripts/physical_claim.py", "--pkg", "demo", "--ver", "1.0.0",
+             "--root", str(self.tmp / "packages")], cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+        (self.tmp / "packages" / "demo" / "1.0.0" / "commands" / "verify").unlink()
+        broken = subprocess.run(
+            [sys.executable, "scripts/physical_claim.py", "--pkg", "demo", "--ver", "1.0.0",
+             "--root", str(self.tmp / "packages")], cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(broken.returncode, 2, broken.stdout)
+        self.assertIn("claims hardware verification but", broken.stdout)
+
+        stat = STAT_WITH_PHYSICAL.replace(
+            "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n", ""
+        ).format(name="@demo/plain", ver="1.0.0")
+        stage_recipe(self.tmp, stat=stat, verify=None, pkg="plain")
+        none = subprocess.run(
+            [sys.executable, "scripts/physical_claim.py", "--pkg", "plain", "--ver", "1.0.0",
+             "--root", str(self.tmp / "packages")], cwd=str(ROOT), capture_output=True, text=True,
+        )
+        self.assertEqual(none.returncode, 1, none.stdout)
+        self.assertIn("no hardware verification", none.stdout)
+
+    def test_the_publish_job_asks_the_claim_script_before_rendering(self):
+        # The gate is a line of workflow, so nothing else can catch it drifting back to
+        # "render for every recipe" - which is the bug this whole claim exists for.
+        build = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        self.assertIn("scripts/physical_claim.py", build)
+        render_step = build[build.index("name: Render the hardware action"):]
+        head = render_step[: render_step.index("python3 scripts/render.py")]
+        self.assertIn("physical_claim.py", head)
+
+    def test_a_failing_build_leg_does_not_stop_the_other_recipes_publishing(self):
+        # Publishing is one job per recipe, and it used to be gated on `success()` by
+        # GitHub's implicit rule: one recipe failing its build skipped the whole job, so
+        # a broken recipe also withheld the healthy ones. `always()` is what makes the
+        # job per-recipe; the leg that has no tree still fails loudly on its own.
+        build = (ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        job = build[build.index("\n  publish:\n"):]
+        head = job[: job.index("    steps:")]
+        self.assertIn("needs: [detect, build]", head)
+        self.assertIn("always()", head.split("if:", 1)[1])
+        self.assertIn("needs.detect.outputs.publish == 'true'", head)
+
     def test_a_verify_step_without_physical_config_is_refused(self):
         stat = STAT_WITH_PHYSICAL.format(name="@demo/demo", ver="1.0.0").replace(
             "\nphysical:\n  registry: https://registry.example.test/\n  auth: none\n  source: registry\n",
@@ -1044,10 +1118,18 @@ def real_recipes():
     found = []
     for stat in sorted((ROOT / "packages").glob("**/.stat")):
         parts = stat.parent.relative_to(ROOT / "packages").parts
-        if len(parts) == 2:
-            found.append((parts[0], parts[1], stat.parent))
-        elif len(parts) == 3:
-            found.append(("%s/%s" % (parts[0], parts[1]), parts[2], stat.parent))
+        if len(parts) not in (2, 3):
+            continue
+        pkg = parts[0] if len(parts) == 2 else "%s/%s" % (parts[0], parts[1])
+        ver = parts[-1]
+        # `physical:` is optional: a recipe without it is simply not verified on silicon,
+        # and its hardware action does not exist to render. This helper answers "which
+        # recipes claim hardware verification", not "which recipes exist" - a recipe that
+        # claims it without a verify snippet is caught by the claim script's third exit
+        # code and by `--check-all`, not here.
+        if not rl.load_stat(rl.find_target(ROOT / "packages", pkg, ver)).get("physical"):
+            continue
+        found.append((pkg, ver, stat.parent))
     return found
 
 
@@ -1178,12 +1260,20 @@ class RealRecipeTests(unittest.TestCase):
 
     def test_the_verification_does_not_reach_into_the_build_tree(self):
         # A hardware run installs what consumers install; reading ../src would verify
-        # something nobody can get from a registry.
+        # something nobody can get from a registry. What the snippet may read is what the
+        # hardware wrapper exported before calling it: PHYSICAL_WORK (the scratch tree) or
+        # PHYSICAL_CONSUMER (the install tree inside it). Requiring one specific name
+        # failed bun, whose snippet only needs the consumer tree - the rule is "reads a
+        # path the wrapper owns", not "reads the one path the first recipes used".
+        provided = ("PHYSICAL_WORK", "PHYSICAL_CONSUMER", "PHYSICAL_PKG", "PHYSICAL_VER")
         for pkg, ver, recipe in self.PACKAGES:
             text = read(recipe / "commands" / "verify")
             with self.subTest(recipe=str(recipe.relative_to(ROOT))):
                 self.assertNotIn("../src", text)
-                self.assertIn("PHYSICAL_WORK", text)
+                self.assertTrue(
+                    any(name in text for name in provided),
+                    "the verify snippet reads nothing the hardware wrapper provides",
+                )
 
 
 if __name__ == "__main__":

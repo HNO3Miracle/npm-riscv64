@@ -82,6 +82,28 @@ def variants_of(stat: dict) -> list[str]:
     return [variant for variant in VARIANTS if variant in present] or [DEFAULT_VARIANT]
 
 
+def covers_of(stat: dict, variants: list[str] | None = None) -> list[str]:
+    """The ABIs a built artifact can run on: ``covers``, or ``variants`` when absent.
+
+    ``variants`` answers "how many artifacts do we build", not "where can this artifact
+    run". For a Node native extension the two coincide - a .node serves only the libc it
+    was linked against - but a statically linked payload runs on both riscv64 userspaces
+    from a single build. A recipe states that with ``covers:``, which defaults to
+    ``variants`` so every existing recipe keeps its exact behaviour (CX9).
+
+    The order is the fixed ABI order, both because the daily data comparison wants a
+    stable order and because the test loop runs glibc first.
+    """
+    declared = variants if variants is not None else variants_of(stat)
+    raw = stat.get("covers")
+    if raw is None:
+        return list(declared)
+    entries = [raw] if isinstance(raw, str) else list(raw if isinstance(raw, (list, tuple)) else [])
+    present = {str(entry).strip().lower() for entry in entries}
+    present.update(declared)
+    return [variant for variant in VARIANTS if variant in present] or list(declared)
+
+
 def artifacts_globs(stat: dict) -> dict[str, str]:
     """``{variant: glob}``, accepting both shapes of ``artifacts:``.
 
@@ -451,10 +473,13 @@ def validate_stat(target: Target, stat: dict) -> list[str]:
         problems.extend(_validate_publish_entries(target, publish))
 
     problems.extend(_validate_upstream_increments(target, stat.get("upstream_increments")))
+    # A hardware run verifies an ABI the artifact can run on, which is ``covers`` - not
+    # necessarily an ABI this recipe builds (CX9: one static build, two userspaces).
     problems.extend(
-        validate_physical(target, stat.get("physical"), variants=variants_of(stat))
+        validate_physical(target, stat.get("physical"), variants=covers_of(stat))
     )
     problems.extend(validate_variants(target, stat, problems=[]))
+    problems.extend(validate_covers(target, stat, problems=[]))
 
     return problems
 
@@ -533,7 +558,7 @@ def physical_variants_of(stat: dict, variants: list[str] | None = None) -> list[
     architecture (the recipe's own verify step does that); execution is out of scope, and
     saying so is the point of this list (D43, stage 6).
     """
-    declared = variants if variants is not None else variants_of(stat)
+    declared = variants if variants is not None else covers_of(stat)
     physical = stat.get("physical")
     if not isinstance(physical, dict):
         return list(declared)
@@ -560,6 +585,58 @@ def _names_abi(path: str, variant: str) -> bool:
     return any(
         re.search(rf"(?:^|[._/-]){tag}(?:[._/-]|$)", text) is not None for tag in tags
     )
+
+
+def validate_covers(target: Target, stat: dict, problems: list[str]) -> list[str]:
+    """Rules for the optional ``covers:`` field (CX9).
+
+    ``covers`` widens the platform labels a version carries beyond what it builds, so the
+    two ways to get it wrong are a malformed list and an ABI the recipe does not build at
+    all: a version that builds only musl but claims glibc coverage while shipping a
+    dynamically linked binary would put a wrong label on the homepage. That last case
+    cannot be decided from YAML - it needs the artifact - so it is enforced by
+    ``scripts/assert_coverage.py`` in the test step and again at publish time.
+    """
+    raw = stat.get("covers")
+    if raw is not None:
+        if isinstance(raw, str):
+            problems.append("covers must be a list, not a string (write ['glibc', 'musl'])")
+        elif not isinstance(raw, (list, tuple)):
+            problems.append("covers must be a list of ABI names")
+        else:
+            values = [str(entry).strip().lower() for entry in raw]
+            if not values:
+                problems.append("covers must not be empty (omit the field to cover variants)")
+            unknown = [value for value in values if value not in VARIANTS]
+            if unknown:
+                problems.append(
+                    f"covers {unknown} are not supported; use values from {VARIANTS}"
+                )
+            repeated = [value for value in set(values) if values.count(value) > 1]
+            if repeated:
+                problems.append(f"covers repeats {sorted(repeated)}")
+            ordered = [value for value in VARIANTS if value in values]
+            if values != ordered:
+                problems.append(
+                    f"covers {values} is not in the fixed order {list(VARIANTS)}"
+                )
+
+    declared = variants_of(stat)
+    # Compare against what the field *says*, not against covers_of's silent union: the
+    # union keeps the model usable for render, while the declaration itself has to name
+    # every built ABI or the coverage claim understates what ships.
+    if isinstance(raw, (list, tuple)):
+        said = {str(entry).strip().lower() for entry in raw}
+        covered = [variant for variant in VARIANTS if variant in said]
+    else:
+        covered = list(declared)
+    missing = [variant for variant in declared if variant not in covered]
+    if missing:
+        problems.append(
+            f"covers {covered} drops {missing} which variants builds: a recipe covers at "
+            "least every ABI it builds"
+        )
+    return problems
 
 
 def validate_variants(target: Target, stat: dict, problems: list[str]) -> list[str]:
@@ -628,8 +705,18 @@ def validate_variants(target: Target, stat: dict, problems: list[str]) -> list[s
     for index, entry in enumerate(stat.get("npm_publish") or []):
         if not isinstance(entry, dict):
             continue
+        # An alias dependency is not a package this recipe publishes under that name - the
+        # spec inside optional_dependency_specs points at the real (name, version) pair,
+        # and _validate_publish_entries checks that pair exists (CX10).
+        aliases = {
+            str(item.get("name"))
+            for item in (entry.get("optional_dependency_specs") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
         for dep in entry.get("optional_dependencies") or []:
             dep_name = str(dep)
+            if dep_name in aliases:
+                continue
             if "riscv64" in dep_name.lower() and dep_name not in published:
                 problems.append(
                     f"npm_publish[{index}].optional_dependencies references '{dep_name}', "
@@ -804,9 +891,14 @@ def _validate_upstream_increments(target: Target, increments) -> list[str]:
 
 def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
     problems: list[str] = []
-    names: list[str] = []
+    # Keyed by (name, version), not by name: upstream ships a platform payload as a
+    # *version* of the same package ("@openai/codex@0.174.0-linux-x64"), so a recipe
+    # legitimately publishes several versions of one name from one directory (CX10).
+    # What must not repeat is the exact (name, version) pair - that is publishing twice.
+    keys: list[tuple[str, str]] = []
     versions: dict[str, str] = {}
-    roles: dict[str, str] = {}
+    roles: dict[tuple[str, str], str] = {}
+    published: list[tuple[str, str]] = []
 
     for index, entry in enumerate(publish):
         where = f"npm_publish[{index}]"
@@ -816,22 +908,47 @@ def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
         role = entry.get("role")
         name = entry.get("name")
         version = entry.get("version")
+        tag = entry.get("tag")
         if role not in ROLES:
             problems.append(f"{where}.role must be one of {ROLES}")
         if not name:
             problems.append(f"{where}.name is required")
-        elif name in names:
-            problems.append(f"{where}.name '{name}' is duplicated")
+        elif (str(name), str(version or "")) in keys:
+            problems.append(f"{where}: {name}@{version} is duplicated")
         else:
-            names.append(name)
-            versions[name] = str(version or "")
-            roles[name] = str(role or "")
+            keys.append((str(name), str(version or "")))
+            versions[str(name)] = str(version or "")
+            # Keyed by (name, version): upstream publishes several versions of one name,
+            # so a name alone does not identify which package a role belongs to (CX10).
+            roles[(str(name), str(version or ""))] = str(role or "")
+            published.append((str(name), str(version or "")))
         if not version:
             problems.append(f"{where}.version is required")
-        elif str(version) != target.ver:
+        elif str(version) != target.ver and not str(version).startswith(f"{target.ver}-"):
             problems.append(
-                f"{where}.version '{version}' does not match the recipe version "
-                f"directory '{target.ver}' (one directory describes one release)"
+                f"{where}.version '{version}' is neither the recipe version "
+                f"'{target.ver}' nor a suffixed version of it ('{target.ver}-<tag>'); "
+                "one directory describes one release, and a platform payload is that "
+                "release under its own version (CX10)"
+            )
+        # A suffixed version must not carry the `latest` tag (CX4): publishing
+        # "0.174.0-linux-riscv64" as latest points dist-tags.latest at a package that
+        # has no JS entry point, and every consumer of the name would break.
+        if str(version or "") != target.ver:
+            if not tag:
+                problems.append(
+                    f"{where}: version '{version}' differs from the recipe version, so it "
+                    "must declare its own dist-tag (tag: linux-riscv64) - publishing it as "
+                    "latest would hijack the name for consumers of the JS package"
+                )
+            elif str(tag) == "latest":
+                problems.append(
+                    f"{where}: tag must not be 'latest' for the suffixed version '{version}'"
+                )
+        elif tag is not None and str(tag) != "latest":
+            problems.append(
+                f"{where}: tag '{tag}' is pointless on the recipe version itself; the main "
+                "package owns 'latest'"
             )
         if not entry.get("dir"):
             problems.append(f"{where}.dir is required (path inside the source tree)")
@@ -900,6 +1017,50 @@ def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
     for index, entry in enumerate(publish):
         if not isinstance(entry, dict):
             continue
+        specs = entry.get("optional_dependency_specs")
+        if specs is None:
+            continue
+        if not isinstance(specs, list) or not specs:
+            problems.append(
+                f"npm_publish[{index}].optional_dependency_specs must be a non-empty list "
+                "of {name, spec} items"
+            )
+            continue
+        if entry.get("role") != "main":
+            problems.append(
+                f"npm_publish[{index}].optional_dependency_specs belongs on the main package"
+            )
+        for item in specs:
+            if not isinstance(item, dict):
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs items must be mappings"
+                )
+                continue
+            alias = str(item.get("name") or "")
+            spec = str(item.get("spec") or "")
+            if not alias or not spec.startswith("npm:"):
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs item needs a name and a "
+                    "spec of the form npm:<published-name>@<published-version>"
+                )
+                continue
+            target_name, _, target_version = spec[len("npm:"):].rpartition("@")
+            if (target_name, target_version) not in published:
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs '{alias}' -> '{spec}' "
+                    "does not name a platform package this recipe publishes "
+                    f"({', '.join(f'{n}@{v}' for n, v in published)})"
+                )
+            elif roles.get((target_name, target_version)) not in PLATFORM_ROLES:
+                problems.append(
+                    f"npm_publish[{index}].optional_dependency_specs '{alias}' points at "
+                    f"{target_name}@{target_version}, which is "
+                    f"role={roles.get((target_name, target_version))}; "
+                    "an alias has to point at a platform package"
+                )
+    for index, entry in enumerate(publish):
+        if not isinstance(entry, dict):
+            continue
         deps = entry.get("optional_dependencies")
         if deps is None:
             continue
@@ -911,17 +1072,28 @@ def _validate_publish_entries(target: Target, publish: Iterable) -> list[str]:
                 f"npm_publish[{index}].optional_dependencies belongs on the main package "
                 "(the package that references the platform ones)"
             )
+        aliases = {
+            str(item.get("name")): str(item.get("spec"))
+            for item in (entry.get("optional_dependency_specs") or [])
+            if isinstance(item, dict)
+        }
         for dep in deps:
             dep_name = str(dep)
+            if dep_name in aliases:
+                # An alias dependency is a name npm never resolves from a registry: the
+                # spec directs it at a published (name, version) pair, which is how the
+                # upstream wrapper addresses its platform payloads (CX10).
+                continue
             if dep_name not in versions:
                 problems.append(
                     f"npm_publish[{index}].optional_dependencies references unknown package "
                     f"'{dep_name}'"
                 )
-            elif roles.get(dep_name) not in PLATFORM_ROLES:
+            elif roles.get((dep_name, versions.get(dep_name, ""))) not in PLATFORM_ROLES:
                 problems.append(
                     f"npm_publish[{index}].optional_dependencies '{dep_name}' is "
-                    f"role={roles.get(dep_name)}; it must be a platform package"
+                    f"role={roles.get((dep_name, versions.get(dep_name, '')))}; "
+                    "it must be a platform package"
                 )
             elif versions[dep_name] != str(entry.get("version") or ""):
                 problems.append(

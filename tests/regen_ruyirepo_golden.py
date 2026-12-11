@@ -25,12 +25,16 @@ FIXED_COMMIT = "a1b2c3d"
 
 
 class FixedLookup:
-    """The three recipes are published; the lookup is stubbed so goldens need no network."""
+    """The recipes are published; the lookup is stubbed so goldens need no network."""
 
     PUBLISHED = {
         "bufferutil": ["4.2.0"],
         "rolldown": ["1.3.3"],
         "utf-8-validate": ["6.0.6"],
+        # codex is not on the registry yet; listing it here keeps the snapshot a review
+        # surface for the row this recipe will publish, instead of leaving the only
+        # single-build/two-libc row out of the snapshot until after the fact.
+        "@openai/codex": ["0.174.0"],
     }
 
     def versions(self, package: str) -> list[str] | None:

@@ -72,6 +72,11 @@ if (mode === "--shell") {
     // Space separated: overlay paths are validated to contain no whitespace.
     OVERLAY: (spec.overlay || []).join(" "),
     ALLOW_OVERWRITE: spec.allow_overwrite ? "true" : "",
+    TAG: spec.tag || "latest",
+    // Which ABI this package is *for*: the publish step needs it to tell the other
+    // ABI's package (absent from a single-variant build tree) from a package this build
+    // failed to produce.
+    LIBC: spec.libc || "",
   };
   for (const [key, value] of Object.entries(scalars)) {
     console.log("P_" + key + "=" + shellQuote(value));

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Proves that the *published* codex works on real riscv64 hardware.
+#
+# The emulated test step already runs the binary out of the built tree inside a riscv64
+# container. This step asks the question a consumer actually asks (D41): starting from
+# the package npm installs out of a registry, does the launcher find the riscv64 payload
+# and run it - on this CPU, with no source tree and no build directory?
+#
+# The most interesting thing it proves is the two-line launcher patch: the wrapper
+# decides which platform package to load from `process.arch`, and before the patch
+# riscv64 fell into `Unsupported platform`. A green run here means the alias resolved
+# and the payload ran, not that a file exists.
+#
+# Inputs come from the generated wrapper (scripts/physical_template.sh): PHYSICAL_CONSUMER
+# holds the consumer project npm installed into. Facts and checks are reported through
+# physical_fact / physical_check, so this file never writes JSON.
+set -euo pipefail
+
+consumer="${PHYSICAL_CONSUMER:?physical.sh sets PHYSICAL_CONSUMER}"
+pkg="@openai/codex"
+pkg_dir="$consumer/node_modules/@openai/codex"
+[ -d "$pkg_dir" ] || {
+  echo "ERROR: $pkg is not installed in $consumer" >&2
+  exit 13
+}
+
+physical_fact installed_version "$(node -p 'require(process.argv[1] + "/package.json").version' "$pkg_dir")"
+
+# Where the launcher looks: the aliased platform package, then the wrapper's own
+# vendor directory. Both paths are reported, because "the alias did not install"
+# and "the payload is missing" are different failures for a consumer.
+payload=""
+alias_dir="$consumer/node_modules/@openai/codex-linux-riscv64"
+if [ -d "$alias_dir" ]; then
+  physical_fact alias_package "$alias_dir"
+  payload="$alias_dir/vendor/riscv64gc-unknown-linux-musl"
+else
+  physical_fact alias_package "missing"
+fi
+if [ ! -d "$payload" ]; then
+  payload="$pkg_dir/vendor/riscv64gc-unknown-linux-musl"
+fi
+if [ -d "$payload" ]; then
+  physical_fact payload_dir "$payload"
+else
+  physical_check payload fail "no vendor/riscv64gc-unknown-linux-musl in the installed package"
+  exit 14
+fi
+
+# Everything this step writes goes into the wrapper's own workspace: a hardware run
+# must leave nothing behind, and writing next to the consumer project would.
+mkdir -p "$PHYSICAL_WORK"
+physical_fact consumer "$consumer"
+physical_elf "$payload/bin/codex" || exit 14
+
+# The launcher is the part a consumer touches: run it, not the binary behind it.
+launcher="$consumer/node_modules/.bin/codex"
+[ -x "$launcher" ] || {
+  physical_check launcher fail "no node_modules/.bin/codex"
+  exit 14
+}
+version_out="$("$launcher" --version 2>&1)" || {
+  physical_check launcher fail "the launcher exited non-zero: $version_out"
+  exit 14
+}
+physical_fact launcher_version "$version_out"
+if printf '%s' "$version_out" | grep -qx "codex-cli 0.174.0"; then
+  physical_check launcher ok "$version_out"
+else
+  physical_check launcher fail "unexpected --version output: $version_out"
+  exit 14
+fi
+
+help_out="$("$launcher" --help 2>&1)" || {
+  physical_check help fail "the launcher exited non-zero for --help"
+  exit 14
+}
+physical_check help ok "codex --help exited 0 ($(printf '%s' "$help_out" | wc -l | tr -d ' ') lines)"
+
+# The bundled tools are part of the payload: codex runs its own rg from codex-path and
+# its own bwrap on Linux, and a missing or foreign-architecture one turns into a
+# confusing runtime error later rather than a failed verification now.
+physical_elf "$payload/codex-path/rg" || exit 14
+physical_elf "$payload/codex-resources/bwrap" || exit 14
+rg_out="$("$payload/codex-path/rg" --version 2>&1 | head -1)" || {
+  physical_check rg fail "the bundled rg did not run"
+  exit 14
+}
+physical_check rg ok "$rg_out"
+
+echo "[verify] codex@0.174.0 runs from the installed package on $(uname -m)"

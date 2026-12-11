@@ -1,0 +1,325 @@
+#!/bin/bash
+# Build the riscv64 payload: a statically linked musl `codex`, the `rg` it looks for on
+# its own PATH, and the `bwrap` it uses as a sandbox on Linux - then assemble the
+# vendor tree upstream's platform package ships.
+#
+# The order is correctness, not style, and every step below exists because the
+# previous obvious version failed (measured; see §2.4.2 of the plan):
+#
+#   1. pre-build the C dependencies for the target, because openssl-sys and libcap's
+#      pkg-config look for the *host's* libraries and fail with
+#      "pkg-config has not been configured to support cross-compilation";
+#   2. stub out v8: cargo resolves the whole workspace even for one binary, and that
+#      drags in rusty_v8 plus its chromium submodules (gigabytes) for a crate
+#      (code-mode-host) this payload does not ship;
+#   3. link with lld through the musl-gcc driver: the musl toolchain's binutils 2.37
+#      cannot link 3048 objects ("bfd_new_link_order failed"),
+#   4. force a static, non-PIE binary and strip at link time: rustc's musl target is
+#      not crt-static by default (the first "successful" build was dynamically linked),
+#      static-pie is impossible with this toolchain (its crt/libc are not PIC), and
+#      without `-C strip=symbols` the intermediate is 2.5 GB and a later `strip`
+#      runs out of memory;
+#   5. build bwrap *before* codex: codex verifies the bundled bwrap against a sha256
+#      baked in at compile time (CODEX_BWRAP_SHA256), so the digest has to exist first.
+set -euo pipefail
+
+TARGET="riscv64gc-unknown-linux-musl"
+TARGET_ENV="$(echo "$TARGET" | tr 'a-z-' 'A-Z_')"
+ROOT="$PWD"
+CRATE_DIR="$ROOT/codex-rs"
+VENDOR="$ROOT/out/platform-riscv64/vendor/$TARGET"
+DEPS="${CODEX_DEPS_DIR:-${HOME:-/tmp}/codex-deps}"
+JOBS="${JOBS:-$(nproc)}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+# --- 1. C dependencies for the target --------------------------------------------
+# Cached across builds in $HOME (the action gives every step a workspace HOME), because
+# both are cheap to rebuild and expensive to fetch twice.
+mkdir -p "$DEPS"
+if [ ! -f "$DEPS/prefix-openssl/lib/libssl.a" ]; then
+  echo "[build] cross-building OpenSSL for $TARGET into $DEPS/prefix-openssl"
+  cd "$DEPS"
+  curl -sSfL -o openssl.tar.gz \
+    https://github.com/openssl/openssl/releases/download/openssl-3.6.4/openssl-3.6.4.tar.gz
+  echo "9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef  openssl.tar.gz" \
+    | sha256sum -c - >/dev/null
+  tar xzf openssl.tar.gz
+  cd openssl-3.6.4
+  # linux64-riscv64 is what upstream's own musl script configures: the "linux64" is the
+  # host word in OpenSSL's naming, not the target ABI.
+  CC="/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc" \
+    perl ./Configure linux64-riscv64 --prefix="$DEPS/prefix-openssl" \
+      no-shared no-module no-tests no-comp no-zlib no-docs no-apps >/dev/null
+  make -j"$JOBS" build_libs >/dev/null
+  make install_dev >/dev/null
+  cd "$ROOT"
+  test -f "$DEPS/prefix-openssl/lib/libssl.a" || {
+    echo "ERROR: OpenSSL did not produce libssl.a for the musl target" >&2
+    exit 1
+  }
+fi
+if [ ! -f "$DEPS/prefix-libcap/lib/pkgconfig/libcap.pc" ]; then
+  echo "[build] cross-building libcap for $TARGET into $DEPS/prefix-libcap"
+  cd "$DEPS"
+  curl -sSfL -o libcap.tar.xz \
+    https://mirrors.edge.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.75.tar.xz
+  echo "de4e7e064c9ba451d5234dd46e897d7c71c96a9ebf9a0c445bc04f4742d83632  libcap.tar.xz" \
+    | sha256sum -c - >/dev/null
+  tar xJf libcap.tar.xz
+  LP="$DEPS/prefix-libcap"
+  mkdir -p "$LP/lib" "$LP/include/sys" "$LP/include/linux" "$LP/lib/pkgconfig"
+  # BUILD_CC has to point at the host compiler: libcap's build runs a small helper
+  # (_makenames) to generate cap_names.h, and a riscv64 helper cannot run here. Without
+  # it the header comes out empty and the build fails with "__CAP_BITS undeclared".
+  # The stale outputs go first, or the previous (wrong) ones are reused.
+  rm -f libcap-2.75/libcap/cap_names.h libcap-2.75/libcap/_makenames
+  make -C libcap-2.75/libcap -j"$JOBS" \
+    BUILD_CC=gcc \
+    CC=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc \
+    AR=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-ar \
+    RANLIB=/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-ranlib \
+    libcap.a >/dev/null
+  cp libcap-2.75/libcap/libcap.a "$LP/lib/libcap.a"
+  cp libcap-2.75/libcap/include/uapi/linux/capability.h "$LP/include/linux/capability.h"
+  cp libcap-2.75/libcap/include/sys/capability.h "$LP/include/sys/capability.h"
+  # A pkg-config file written by hand: libcap's own install target would look for a
+  # host installation, and all bwrap's build script needs are -L/-I/-lcap.
+  cat > "$LP/lib/pkgconfig/libcap.pc" <<PC
+prefix=$LP
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: libcap
+Description: Linux capabilities
+Version: 2.75
+Libs: -L\${libdir} -lcap
+Cflags: -I\${includedir}
+PC
+  cd "$ROOT"
+  test -f "$LP/lib/libcap.a" || {
+    echo "ERROR: libcap did not produce libcap.a for the musl target" >&2
+    exit 1
+  }
+fi
+
+# --- 2. stub out v8 -------------------------------------------------------------
+# Only code-mode-host/code-mode-runtime use v8, and this payload does not ship them,
+# but cargo still resolves the whole workspace graph before it knows that.
+STUB_DIR="$CRATE_DIR/v8-stub"
+mkdir -p "$STUB_DIR/src"
+cat > "$STUB_DIR/Cargo.toml" <<'TOML'
+[package]
+name = "v8"
+version = "152.2.0"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+v8_enable_sandbox = []
+TOML
+cat > "$STUB_DIR/src/lib.rs" <<'RS'
+//! Stub of the v8 crate, present only so cargo does not have to fetch rusty_v8 (and its
+//! chromium submodules) for a binary this recipe does not build. Nothing links against
+//! it; a workspace member that did would fail loudly here rather than silently.
+RS
+# The guard is the *patch* section, not the dependency's URL: the workspace legitimately
+# mentions rusty_v8 as a git dependency, and matching that would skip the patch entirely
+# (measured: a clean CARGO_HOME then clones the crate and its chromium submodules).
+if ! grep -q 'patch."https://github.com/openai-oss-forks/rusty_v8.git"' "$CRATE_DIR/Cargo.toml"; then
+  {
+    echo ''
+    echo '# Added by the riscv64 recipe: v8 is needed only by crates this payload does not'
+    echo '# build, and cloning rusty_v8 + chromium submodules for the whole workspace is'
+    echo '# gigabytes of download for nothing (see commands/build).'
+    echo '[patch."https://github.com/openai-oss-forks/rusty_v8.git"]'
+    echo 'v8 = { path = "v8-stub" }'
+  } >> "$CRATE_DIR/Cargo.toml"
+fi
+
+# --- 3./4. linker and codegen ----------------------------------------------------
+# A wrapper around musl-gcc, because gcc supplies the -static/crt/libc wiring rustc
+# expects while lld does the actual link.
+#
+# The wrapper does not rely on `-fuse-ld=lld` finding anything: collect2 searches for
+# a program named `ld` next to the toolchain it drives, not on $PATH, so an image whose
+# lld lives in /usr/bin fails with `collect2: fatal error: cannot find 'ld'` even though
+# `ld.lld` is right there. Hence a private directory of the names gcc looks for, handed
+# over with `-B`: that makes the link depend on "some lld exists", not on where the
+# toolchain image happened to put it.
+LLD="$(command -v ld.lld || command -v lld || true)"
+if [ -z "$LLD" ]; then
+  for candidate in /usr/bin/ld.lld /usr/bin/lld /usr/lib/llvm-*/bin/ld.lld; do
+    [ -x "$candidate" ] && LLD="$candidate" && break
+  done
+fi
+if [ -z "$LLD" ]; then
+  echo "no lld found: this image cannot link a static riscv64 binary" >&2
+  echo "  rebuild it from docker/riscv64-cross.Dockerfile (it installs lld) and repin" >&2
+  echo "  RISCV_IMAGE; linking with the toolchain's bfd ld fails on this target" >&2
+  exit 1
+fi
+mkdir -p "$WORK/ld-bin"
+ln -sf "$LLD" "$WORK/ld-bin/ld"
+ln -sf "$LLD" "$WORK/ld-bin/ld.lld"
+ln -sf "$LLD" "$WORK/ld-bin/riscv64-linux-musl-ld"
+echo "linking with lld at $LLD (via -B$WORK/ld-bin)"
+cat > "$WORK/lld-wrap.sh" <<WRAP
+#!/bin/bash
+exec /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-gcc -B"$WORK/ld-bin/" "\$@" -fuse-ld=lld
+WRAP
+chmod +x "$WORK/lld-wrap.sh"
+
+LRISCV_BIN="/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$WORK/lld-wrap.sh"
+export "CC_riscv64gc_unknown_linux_musl=${LRISCV_BIN}-gcc"
+export "CXX_riscv64gc_unknown_linux_musl=${LRISCV_BIN}-g++"
+export "AR_riscv64gc_unknown_linux_musl=${LRISCV_BIN}-ar"
+export RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=static -C link-arg=-static -C strip=symbols"
+export AWS_LC_SYS_NO_JITTER_ENTROPY=1
+export PKG_CONFIG_ALLOW_CROSS=1
+export PKG_CONFIG_PATH="$DEPS/prefix-libcap/lib/pkgconfig"
+export "${TARGET_ENV}_OPENSSL_DIR=$DEPS/prefix-openssl"
+export "${TARGET_ENV}_OPENSSL_NO_VENDOR=1"
+export "${TARGET_ENV}_OPENSSL_STATIC=1"
+export STABLE_GIT_COMMIT="2d42293d1d32079068f1e4ed8aa70fdbf146ec01"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$CRATE_DIR/target}"
+# libgit2's TLS stack failed here ("SSL error: unknown error; class=Ssl (16)") while
+# cloning one of the workspace's git dependencies; the git binary has its own TLS stack
+# and a retry policy. This changes no source and no output - only who performs the fetch.
+export CARGO_NET_GIT_FETCH_WITH_CLI=true
+export CARGO_NET_RETRY=5
+
+# --- resource budget -------------------------------------------------------------
+# The peak of this build belongs to the compiler, not to the recipe: ~1000 crates, thin
+# LTO across them, and a 275 MB binary. A GitHub-hosted runner has 4 cores and 16 GB
+# shared with the daemon and the page cache, and the first CI run was killed at 21
+# minutes in the middle of codegen - which is what an OOM looks like from inside
+# `docker run`. Three knobs, each chosen for what it costs here rather than in general:
+#
+#   * job count from the memory the container can actually see, halved: the runner is
+#     building a sibling recipe in another container at the same time, so only half of
+#     what /proc/meminfo reports belongs to this build. Measured here: a four-job build
+#     of this recipe peaked at 18.3 GB, of which a single rustc was 6.8 GB, so the
+#     average is about 4.5 GB per job and the budget is 4 GB. 16 GB -> 2 jobs,
+#     32 GB -> 4, 64 GB -> 8; never above the CPU count. CODEX_BUILD_JOBS overrides it
+#     when a runner is known to be tighter or roomier than /proc/meminfo suggests;
+#   * thin LTO off: upstream's release profile turns it on, and the cross-module codegen
+#     it adds is the expensive half of the peak. Cost: a somewhat larger binary - this
+#     recipe already strips, and nothing here measures size;
+#   * debuginfo off: upstream ships `debug = "line-tables-only"`, which is memory and disk
+#     spent on something `-C strip=symbols` then removes.
+mem_mb=$(awk '/MemTotal/ {printf "%d", $2 / 1024; exit}' /proc/meminfo)
+cpus=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc)
+jobs=$(( mem_mb / 2 / 4096 ))
+[ "$jobs" -lt 1 ] && jobs=1
+[ "$jobs" -gt "$cpus" ] && jobs=$cpus
+[ -n "${CODEX_BUILD_JOBS:-}" ] && jobs="$CODEX_BUILD_JOBS"
+export CARGO_BUILD_JOBS="$jobs"
+export CARGO_PROFILE_RELEASE_LTO=false
+export CARGO_PROFILE_RELEASE_DEBUG=0
+echo "[build] cargo: $jobs job(s) on $cpus cpu(s), ${mem_mb} MB RAM, thin LTO off, debuginfo off"
+
+mkdir -p "$VENDOR/bin" "$VENDOR/codex-path" "$VENDOR/codex-resources"
+# cargo resolves the workspace upward from the current directory: everything below runs
+# from codex-rs, where the workspace Cargo.toml lives.
+cd "$CRATE_DIR"
+
+# The repo pins its own compiler (rust-toolchain.toml at the checkout root), so rustup
+# picks whatever version that release asked for - and a freshly auto-installed toolchain
+# has no riscv64 target ("can't find crate for `core`"). Installing it here keeps the
+# build on the compiler upstream pinning rather than on the image's default.
+if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
+  echo "[build] adding the $TARGET target to $(rustup show active-toolchain 2>/dev/null || echo "the active toolchain")"
+  rustup target add "$TARGET"
+fi
+echo "[build] $(rustc -V) / $(cargo -V)"
+
+# --- 5a. bwrap (its digest is compiled into codex) -------------------------------
+echo "[build] bwrap"
+# The package is `codex-bwrap`; the binary it produces is `bwrap` (measured: `-p bwrap`
+# matches nothing and cargo suggests `borsh`).
+cargo build --release --target "$TARGET" -p codex-bwrap --bin bwrap
+cp "target/$TARGET/release/bwrap" "$VENDOR/codex-resources/bwrap"
+chmod 0755 "$VENDOR/codex-resources/bwrap"
+/opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-strip \
+  --strip-debug --strip-unneeded "$VENDOR/codex-resources/bwrap"
+CODEX_BWRAP_SHA256="$(sha256sum "$VENDOR/codex-resources/bwrap" | cut -d' ' -f1)"
+export CODEX_BWRAP_SHA256
+echo "[build] bundled bwrap sha256: $CODEX_BWRAP_SHA256"
+
+# --- 5b. codex -------------------------------------------------------------------
+echo "[build] codex-cli --bin codex (this is the long step: ~1000 crates)"
+cargo build --release --target "$TARGET" -p codex-cli --bin codex
+cp "target/$TARGET/release/codex" "$VENDOR/bin/codex"
+chmod 0755 "$VENDOR/bin/codex"
+
+# --- 5c. ripgrep ----------------------------------------------------------------
+# codex looks for `rg` on its own PATH (codex-path), never on the host's: a host rg
+# may not exist, and a stale one changes behaviour silently.
+echo "[build] ripgrep 16.0.0 (static, for the same target)"
+# -lgcc is for ripgrep only: its default allocator is jemalloc, whose C sources reference
+# __ffsdi2, a symbol glibc provides and musl does not - and rustc links with
+# -nodefaultlibs, so libgcc is never searched. Without this the link fails with
+# "undefined symbol: __ffsdi2 referenced by psset.c"; with it, libgcc.a (not libgcc_s,
+# because the link is static by then) supplies the symbol and the binary stays static.
+RG_RUSTFLAGS="$RUSTFLAGS -C link-arg=-lgcc"
+RUSTFLAGS="$RG_RUSTFLAGS" cargo install ripgrep --version 16.0.0 --locked --target "$TARGET" \
+  --root "$WORK/rgroot"
+cp "$WORK/rgroot/bin/rg" "$VENDOR/codex-path/rg"
+chmod 0755 "$VENDOR/codex-path/rg"
+
+# --- 6. metadata upstream's launcher reads --------------------------------------
+cat > "$VENDOR/codex-package.json" <<JSON
+{
+  "layoutVersion": 1,
+  "version": "0.174.0",
+  "target": "$TARGET",
+  "variant": "codex",
+  "entrypoint": "bin/codex",
+  "resourcesDir": "codex-resources",
+  "pathDir": "codex-path"
+}
+JSON
+cp "$VENDOR/codex-package.json" "$ROOT/out/platform-riscv64/codex-package.json"
+
+# --- 7. assertions --------------------------------------------------------------
+file "$VENDOR/bin/codex" | grep -q "UCB RISC-V" || {
+  echo "ERROR: bin/codex is not a RISC-V object" >&2
+  file "$VENDOR/bin/codex" >&2
+  exit 1
+}
+if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -l "$VENDOR/bin/codex" \
+    | grep -q "INTERP"; then
+  echo "ERROR: bin/codex has a PT_INTERP; a static build must not need a loader" >&2
+  exit 1
+fi
+if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -d "$VENDOR/bin/codex" 2>/dev/null \
+    | grep -q "NEEDED"; then
+  echo "ERROR: bin/codex names a shared library; it would not run on a host without it" >&2
+  exit 1
+fi
+for tool in codex-path/rg codex-resources/bwrap; do
+  file "$VENDOR/$tool" | grep -q "UCB RISC-V" || {
+    echo "ERROR: $tool is not a RISC-V object" >&2
+    exit 1
+  }
+  # Static as well: these are shipped to run on either riscv64 userspace.
+  if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -l "$VENDOR/$tool" \
+      | grep -q "INTERP"; then
+    echo "ERROR: $tool has a PT_INTERP; the payload would depend on the host loader" >&2
+    exit 1
+  fi
+  if /opt/riscv64-linux-musl-cross/bin/riscv64-linux-musl-readelf -d "$VENDOR/$tool" 2>/dev/null \
+      | grep -q "NEEDED"; then
+    echo "ERROR: $tool names a shared library" >&2
+    exit 1
+  fi
+done
+for tool in bin/codex codex-path/rg codex-resources/bwrap; do
+  size=$(stat -c%s "$VENDOR/$tool")
+  echo "[build] $tool: $size bytes"
+done
+echo "[build] payload assembled at $ROOT/out/platform-riscv64"

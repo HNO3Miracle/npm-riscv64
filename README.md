@@ -148,9 +148,10 @@ test fails, read the diff - when the change is intended, refresh the snapshot wi
 | level | command | covers |
 | --- | --- | --- |
 | L0 | `python3 -m unittest discover -s tests` | renderer, layering, change detection, rendered YAML validity, golden snapshot of the reference recipe |
+| L0 | `python3 scripts/render.py --check-all` | both actions for every recipe, and the recipe-level consistency the publish job relies on (a `physical:` claim without `commands/verify` fails here, not after the merge) |
 | L1 | `python3 tests/run_action_locally.py --pkg bufferutil --ver 4.2.0` | the rendered action actually fetches, builds and tests under riscv64 emulation |
 | L2 | `python3 tests/l2_publish.py` | publish order A→B, idempotency, manifest merge, name identity, partial-failure re-entry (verdaccio) |
-| L2 | `python3 tests/verify_published.py bufferutil 4.2.0` | what the registry serves, compared file by file with upstream's own tarball (`--shape prebuild\|wrapper\|platform`) |
+| L2 | `python3 tests/verify_published.py bufferutil 4.2.0` | what the registry serves, compared file by file with upstream's own tarball (`--shape prebuild\|wrapper\|platform\|payload`; `--changed <path>` names a file the recipe rewrites on purpose) |
 | patches | `python3 scripts/check_patches.py [--network]` | `upstream/*.patch` are real, declared, repository-free diffs that still apply |
 | L3 | GitHub Actions in a fork | emulated qemu, artifact reuse, real registry publishing |
 | L4 | `.github/workflows/verify-physical.yml` (or a manual run) | the published package installed and exercised on real riscv64 hardware |
@@ -202,6 +203,68 @@ against. That pairing is not a convention the workflow hopes for: the action ask
 test image which libc it provides and fails the job when the answer is not this job's
 variant, before anything is built. Neither image is built on every run: build them
 once, publish them, and let CI pull them.
+
+**Visibility matters more than the pull command.** A public package pulls anonymously,
+and `build.yml` falls back to exactly that when it has no credential - the log says so,
+then proceeds. A private package does not: the pull fails with a bare `unauthorized`,
+which reads like a wrong tag and is not one. Three ways out, in the order to try them:
+
+* **make the package public.** Public container packages allow anonymous pulls, so
+  nothing else is needed, and the "change visibility" control can be unavailable even to
+  an organization owner for a reason that has nothing to do with policy: a package that
+  **inherits permissions from a linked repository** keeps its access control in the
+  repository's hands, and the package setting is locked until that inheritance is
+  removed (package settings -> *Remove inherited permissions*, then Danger zone ->
+  *Change visibility*). A package made public cannot be made private again.
+* **link the package to this repository and select the inheritance** (organization
+  Packages tab -> the package -> *Connect repository* -> then, in package settings,
+  choose to inherit the repository's permissions). Workflows in the linked repository
+  then reach the package with `${{ secrets.GITHUB_TOKEN }}` and `packages: read` - no
+  secret to configure and nothing to rotate. Connecting an already-published package
+  does **not** inherit anything by default, so the inheritance has to be selected
+  explicitly. A fork gains nothing from this: its own `GITHUB_TOKEN` still cannot read
+  packages in the owner's namespace.
+* **add `GHCR_TOKEN`** - a PAT with `read:packages` - in the repository that runs the
+  workflow. `build.yml` prefers it and falls back to the workflow token; a fork needs
+  this one.
+
+Two details that cost the most time, both measured rather than assumed:
+
+* the username in `docker login` does not have to match the token's owner - GHCR
+  authorizes the credential, not the name;
+* a *failed* login is worse than no login, because docker never falls back to anonymous
+  once a credential exists for a registry. The step therefore logs out again when
+  `docker login` fails, so a stale secret cannot turn a pullable image into
+  `unauthorized`.
+
+### Pull requests from forks cannot use a secret at all
+
+GitHub docs: *"With the exception of `GITHUB_TOKEN`, secrets are not passed to the runner
+when a workflow is triggered from a forked repository."* That sentence covers **both**
+repositories, so a `GHCR_TOKEN` contributes nothing to a pull request run - not the one in
+the fork's settings, and not the one in this repository's. The consequences are worth
+stating, because the obvious fix is the wrong one:
+
+| secret lives in | helps a push/dispatch run in that repository | helps this repository's PR run |
+| --- | --- | --- |
+| the fork | yes - and only a PAT can be used there, a fork's `GITHUB_TOKEN` cannot read this namespace | no |
+| this repository | yes | no |
+
+So an outside contributor's pull request runs with an anonymous pull. To make that
+request green without asking them to change anything, the images have to be pullable
+without a credential (public), or the workflow they forked has to name a public image
+(`RISCV_IMAGE` as a repository variable, or a literal once they sync the branch). The
+workflow says this out loud when it detects the combination (no credential + `fork` head),
+and it must not be "fixed" with `pull_request_target`: that runs untrusted pull request
+code with this repository's secrets, which is the classic way to leak them.
+
+A reviewer who needs evidence for a fork pull request can run the same thing locally
+(`scripts/render.py` + the rendered action, see *Verifying a recipe* above); the toolchain
+images are build environment, not the substance under review.
+
+Building the images is a manual run of `toolchain-image.yml` (or a local
+`docker build` + push). The workflow needs `packages: write` to push, so a fork that only
+holds a `read:packages` token can pull the images but not refresh them.
 
 ```bash
 # local builds (the riscv64 one needs qemu binfmt, or docker buildx --platform)
@@ -296,11 +359,15 @@ Setup, in order:
    | `SKIP_PUBLISH` | `true` keeps the build running and skips publishing |
    | `RISCV_IMAGE`, `RISCV_CROSS_IMAGE` | use your own toolchain images |
    | `RISCV_RUNNER` | send the jobs to a self-hosted runner (see the next section) |
+   | `RISCV_MAX_PARALLEL` | how many matrix jobs share one runner's memory (default `2`) |
 
 What a run does:
 
-* **pull request** - detect, fetch, patch, build, test. No publishing: the merge is the
-  approval gate (D5).
+* **pull request** - detect, fetch, patch, build, test, and *assemble* every package the
+  recipe would publish without uploading it (`publish (dry run)`, `PUBLISH_DRY_RUN=1`).
+  No publishing: the merge is the approval gate (D5), and a recipe whose publish step
+  cannot even assemble its package (a base tarball whose integrity moved, an overlay
+  source the build does not produce, a manifest it cannot shape) fails in review.
 * **push to `main`** - the same, plus publishing. A recipe whose artifact did not change
   but whose publish step did is delivered again from the cached tree, without rebuilding.
 * **`workflow_dispatch` with `republish`** - publish every recipe from the cached trees
@@ -320,6 +387,26 @@ Things that surprise people the first time:
 * the registry credential belongs to whoever administers the target registry. A fork
   cannot publish to `RuyiRepo`'s registry just by existing - it needs a credential that
   repository accepts, or `PUBLISH_REGISTRY` pointing at its own.
+
+## How much memory a build needs
+
+A build is a container compiling Rust, so the runner's memory - not its disk, not its
+time - is what gets exceeded first. Measured on this repository's heaviest recipe
+(codex, ~1000 crates, a 266 MB binary):
+
+| what | memory |
+| --- | --- |
+| one `rustc` compiling `codex-core` | 6.8 GB |
+| whole build, four `rustc` in parallel | 18.3 GB |
+| whole build, ten `rustc` in parallel | killed at the 14 GB it was given |
+
+`ubuntu-latest` has 16 GB for **everything on the machine at once**, which is why the
+matrix runs two jobs, not three (`RISCV_MAX_PARALLEL=1` serialises it completely), and
+why a heavy recipe works out its own `CARGO_BUILD_JOBS` from `/proc/meminfo` instead of
+taking the core count. Both are guards, not predictions: if a run is killed with
+`signal: 9` in the middle of `Compiling …`, the runner was short of memory, and the
+answer is a bigger one - `RISCV_RUNNER` to a self-hosted host or a hosted runner with
+32 GB - rather than a smaller recipe.
 
 ## Self-hosted runners
 
@@ -610,6 +697,39 @@ npm_publish:
 
 npm then rejects those installs with `EBADPLATFORM` instead of falling back to upstream
 code, which is the honest signal when only our binary is meant to run.
+
+### One build covering two libcs
+
+`@openai/codex` is the recipe that exercises the rest of that space: upstream ships one
+JS launcher plus one payload *per platform*, and the payloads are versions of the same
+package (`@openai/codex@0.174.0-linux-x64`, `...-linux-arm64`, ...) reached through
+`optionalDependencies` aliases. We keep that layout rather than inventing a name, so:
+
+```
+@openai/codex@0.174.0                  the launcher, dist-tag `latest`
+@openai/codex@0.174.0-linux-riscv64   the payload, dist-tag `linux-riscv64`
+```
+
+npm installs the payload because the manifest says `"os": ["linux"], "cpu":
+["riscv64"]` and the launcher lists it as
+`"@openai/codex-linux-riscv64": "npm:@openai/codex@0.174.0-linux-riscv64"`. The
+launcher itself needs two lines to know what riscv64 is
+(`process.arch === "riscv64"` was falling into `Unsupported platform`); the recipe
+applies that as a patch and republishes the same version, which is why the delivered
+check needs `--changed bin/codex.js` to say the change is intended.
+
+The payload is **statically linked**, so one build serves both riscv64 userspaces
+(`covers: [glibc, musl]`). That is not a claim in YAML: the test step runs the same
+snippet a second time in the other userspace image (`RISCV_TEST_LIBC=glibc` here) and
+`scripts/assert_coverage.py` refuses to publish the second label unless every ELF file
+in the payload has no `PT_INTERP` and no `DT_NEEDED`. The platform manifest therefore
+carries no `libc` field - writing one would make npm refuse the install on a glibc host,
+which is precisely the host the claim is for.
+
+What the payload contains today is Phase A: `bin/codex`, `codex-path/rg` and
+`codex-resources/bwrap` (the binary finds both through `codex-package.json`, so a host's
+own `rg` or `bwrap` is never used). Voice and `codex-mode-host` are later phases; the
+test step reports a payload addition instead of pretending the set is closed.
 
 Pull requests only build and test; merging to `main` is the approval gate that also
 publishes. If publishing fails, the artifact is still there - the four build steps run

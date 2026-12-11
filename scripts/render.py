@@ -502,14 +502,26 @@ def _publish_spec(entry: dict, entries: list[dict], recipe_dir: Path | str) -> d
         spec["allow_overwrite"] = bool(entry.get("allow_overwrite"))
 
     optional: dict[str, str] = {}
+    # Explicit alias specs first: an alias name is one npm never resolves from a registry,
+    # and its spec points at a (name, version) pair this recipe publishes (CX10). The
+    # upstream wrapper addresses its platform payloads this way, because the payloads are
+    # versions of the same package rather than packages of their own.
+    for item in entry.get("optional_dependency_specs") or []:
+        if isinstance(item, dict) and item.get("name") and item.get("spec"):
+            optional[str(item["name"])] = str(item["spec"])
     for dep in entry.get("optional_dependencies") or []:
         dep_name = str(dep)
+        if dep_name in optional:
+            continue
         for candidate in entries:
             if str(candidate.get("name")) == dep_name:
                 optional[dep_name] = str(candidate.get("version") or "")
                 break
     if optional:
         spec["optional"] = optional
+    # Which dist-tag this publish takes. A suffixed platform version must never land on
+    # `latest` (CX4), so the tag travels in the spec and reaches npm publish as --tag.
+    spec["tag"] = str(entry.get("tag") or "latest")
 
     template = entry.get("manifest_template")
     if template:
@@ -538,28 +550,40 @@ def _publish_spec(entry: dict, entries: list[dict], recipe_dir: Path | str) -> d
 
 
 def _publish_order(entries: list[dict]) -> list[dict]:
-    """Platform packages first, then topological order over ``requires``."""
+    """Platform packages first, then topological order over ``requires``.
+
+    Visited by (name, version), not by name: a recipe may publish several versions of one
+    package - the upstream layout where a platform payload is "@demo/cli@<ver>-linux-x64"
+    (CX10) - and de-duplicating by name would silently drop the second one.
+    """
     by_name = {str(e.get("name")): e for e in entries if isinstance(e, dict)}
     platform_roles = {"binary", "binding"}
 
     def deps(entry: dict) -> list[str]:
         return [str(d) for d in (entry.get("requires") or [])]
 
+    def ident(entry: dict) -> tuple[str, str]:
+        return (str(entry.get("name")), str(entry.get("version") or ""))
+
     ordered: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     pending = sorted(
         [e for e in entries if isinstance(e, dict)],
-        key=lambda e: (0 if e.get("role") in platform_roles else 1, str(e.get("name"))),
+        key=lambda e: (
+            0 if e.get("role") in platform_roles else 1,
+            str(e.get("name")),
+            str(e.get("version") or ""),
+        ),
     )
 
     def visit(entry: dict) -> None:
-        name = str(entry.get("name"))
-        if name in seen:
+        key = ident(entry)
+        if key in seen:
             return
         for dep in deps(entry):
             if dep in by_name:
                 visit(by_name[dep])
-        seen.add(name)
+        seen.add(key)
         ordered.append(entry)
 
     for entry in pending:
@@ -568,12 +592,22 @@ def _publish_order(entries: list[dict]) -> list[dict]:
 
 
 def generate_publish(
-    stat: dict, target: rl.Target, artifact_glob: str, recipe_dir: Path
+    stat: dict,
+    target: rl.Target,
+    artifact_glob: str,
+    recipe_dir: Path,
+    variant: str = rl.DEFAULT_VARIANT,
 ) -> str:
     """Generate the host-side publish step.
 
     ``artifact_glob`` is unused here on purpose: the build stages what it produces
     into the source tree, so publishing never moves binaries around.
+
+    ``variant`` is the ABI this job builds. A multi-variant recipe publishes one package
+    per ABI from a single `publish` step, but a build job only holds the artifacts of the
+    ABI it built - the publish job merges every variant's tree afterwards (D43/A1). The
+    rendered step therefore records which ABI it is running for, so a dry run in a build
+    job can skip the packages that belong to the other one instead of calling them missing.
 
     Two kinds of publish source exist (see .dsh/plan.md D33):
 
@@ -614,6 +648,7 @@ def generate_publish(
     template = template.replace("@@AUTH@@", "\n".join(auth_lines))
     template = template.replace("@@SPECS@@", "\n\n".join(spec_blocks))
     template = template.replace("@@IDENT@@", str(target.ident))
+    template = template.replace("@@RUN_ABI@@", str(variant))
     return template
 
 
@@ -767,6 +802,16 @@ def build_variables(
     # A hardware run verifies as many ABIs as the recipe scopes it to, and the rest is
     # reported as not verified rather than counted as a pass (D43, stage 6).
     declared_variants = rl.variants_of(stat)
+    # ABIs the artifact can run on beyond the one this job builds (CX9). One static
+    # build covering two libcs is the case: the second ABI gets its own test step,
+    # because the main step's image must stay the runtime the artifact was built for.
+    covered_variants = rl.covers_of(stat)
+    extra_covered = [abi for abi in covered_variants if abi not in declared_variants]
+    if len(extra_covered) > 1:
+        raise RenderError(
+            f"{target.pkg}@{target.ver}: covers adds {extra_covered}; the template has "
+            "one coverage test step, so declare at most one ABI beyond variants for now"
+        )
     physical_variants = rl.physical_variants_of(stat)
     unverified_variants = [item for item in declared_variants if item not in physical_variants]
 
@@ -805,6 +850,22 @@ def build_variables(
             "target.physical_unverified": " ".join(unverified_variants),
             "target.physical_libc": physical_variants[0],
             "has.unverified_variants": bool(unverified_variants),
+            # Where the artifact runs, which is what the homepage's arch list reports
+            # (Q10) - and the ABI, if any, that needs the coverage test step.
+            "target.covers": " ".join(covered_variants),
+            "has.extra_covers": bool(extra_covered),
+            "extra.abi": extra_covered[0] if extra_covered else declared_variants[0],
+            "extra.image": IMAGES[("native", extra_covered[0] if extra_covered else declared_variants[0])],
+            # The image *tag* alone: CI resolves images by repository + tag, and the other
+            # userspace is the same repository one tag over, so a step can derive it from
+            # the image it was already given instead of hardcoding a registry name.
+            "extra.image_tag": extra_covered[0]
+            if extra_covered and extra_covered[0] == "musl"
+            else "riscv64",
+            # Repository-relative path to the scripts a step runs on the host; steps run
+            # from the workspace root, so this keeps the invocation independent of the
+            # working directory a runner happens to use.
+            "repo.scripts": "scripts",
         }
     )
 
@@ -872,7 +933,9 @@ def build_variables(
     if "patch" not in scripts and layers.patches:
         scripts["patch"] = generate_patch(layers.patches, recipe_dir)
     if "publish" not in scripts:
-        scripts["publish"] = generate_publish(stat, target, artifact_glob, recipe_dir)
+        scripts["publish"] = generate_publish(
+            stat, target, artifact_glob, recipe_dir, variant
+        )
 
     return variables, scripts
 
@@ -1133,15 +1196,38 @@ def cmd_check_all(args: argparse.Namespace) -> int:
         print(f"[FAIL] repository: {problem}")
 
     for template in templates:
+        if not template.is_file():
+            failures += 1
+            print(f"[FAIL] template missing: {template} (rendered actions cannot be checked)")
+            continue
         physical = is_physical_template(template.name)
         for target in targets:
             if physical:
                 stat = rl.load_stat(target)
-                layers = rl.resolve_layers(root, target)
-                if not stat.get("physical") or "verify" not in layers.commands:
+                # Two different situations, and conflating them was a hole: a recipe
+                # without a `physical:` section simply is not hardware-verified, while a
+                # recipe that declares `physical:` has promised a hardware check - if it
+                # then has no snippet to run, the promise is broken and the hardware run
+                # would verify nothing. Skipping the second one silently shipped that.
+                if not stat.get("physical"):
                     print(
-                        f"[SKIP] {target.ident}  (physical: the recipe does not claim "
-                        "hardware verification - no physical: section or no verify snippet)"
+                        f"[SKIP] {target.ident}  (physical: no physical: section, so this "
+                        "recipe does not claim hardware verification)"
+                    )
+                    continue
+                layers = rl.resolve_layers(root, target)
+                missing = [
+                    name
+                    for name in rl.required_snippets_for(template.name)
+                    if name not in layers.commands
+                ]
+                if missing:
+                    failures += 1
+                    print(f"[FAIL] {target.ident} ({template.name})")
+                    print(
+                        f"       the recipe declares physical: but commands/"
+                        f"{', commands/'.join(missing)} is missing - the hardware run "
+                        "would have nothing to verify"
                     )
                     continue
             try:
