@@ -175,8 +175,7 @@ fi
 # Vite is why this version exists: vite@8.4.2 depends on rolldown ~1.4.0, and with
 # upstream's rolldown it stops on riscv64 before it bundles anything ("Cannot find native
 # binding", measured on the K3). The check below installs that vite with the rolldown
-# packed above in place of upstream's (an override, the way a mirror-backed install
-# resolves it) and runs both of vite's paths: a production build, which is rolldown
+# packed above in place of upstream's and runs both of vite's paths: a production build, which is rolldown
 # bundling, and the dev server, which transforms TypeScript per request through the same
 # binding.
 #
@@ -198,16 +197,19 @@ fs.writeFileSync(file, JSON.stringify({
   name: "rolldown-riscv64-vite",
   private: true,
   type: "module",
-  devDependencies: { vite, [bindingPkg]: `file:${bindingTgz}` },
-  overrides: { rolldown: `file:${wrapperTgz}` },
+  devDependencies: { vite, rolldown: `file:${wrapperTgz}`, [bindingPkg]: `file:${bindingTgz}` },
 }, null, 2) + "\n");
 JS
 (
   cd "$vite_dir"
   npm install --no-audit --no-fund --no-package-lock --ignore-scripts >/dev/null
 )
-# The override has to have taken: a vite that resolved upstream's rolldown would fail
-# below for the wrong reason, or - on a platform upstream supports - pass for it.
+# The packed rolldown is a direct dependency of the app, and vite's "~1.4.0" is satisfied
+# by it, so npm hoists that one copy. Not an "overrides" entry with a file: spec: npm 9,
+# which the glibc test image ships, rejects that ("Invalid comparator: file:...",
+# measured with 9.2.0). A second copy under vite would mean vite is not using ours.
+[ ! -e "$vite_dir/node_modules/vite/node_modules/rolldown" ] \
+  || fail "vite got its own copy of rolldown instead of the packed one"
 resolved="$(cd "$vite_dir" && node -p 'require("rolldown/package.json").version')"
 [ "$resolved" = "$version" ] || fail "vite resolved rolldown@$resolved, expected the packed $version"
 [ -f "$vite_dir/node_modules/$BINDING_PKG/$BINDING_NAME" ] || fail "the vite app has no $BINDING_PKG"
